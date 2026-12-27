@@ -2643,6 +2643,7 @@ void OreMinerV2::botReset(Actor *player) {
   mBotNextGm = 0;
   mBotNextStep = 0;
   mBotMinedAt = 0;
+  mBotWarnAt = 0;
   mBotStatus.clear();
 }
 
@@ -2703,6 +2704,19 @@ bool OreMinerV2::botTick(Actor *player, uint64_t now) {
       return true;
     }
     if (mBreak.active) cancelBreak(player);
+
+    // Кирка в хотбаре: без неё руду в выживании не сломать (а руками это
+    // минуты и гарантированный флаг «копал слишком долго/странно»).
+    if (ItemUtils::getBestItem(SItemType::Pickaxe, true) < 0) {
+      mBotStatus = "Bot: no pickaxe in hotbar";
+      if (now - mBotWarnAt > 5000) {
+        mBotWarnAt = now;
+        ChatUtils::displayClientMessage(
+            "§7[OreMinerV2] §cBot§7: в хотбаре нет кирки — руду в выживании не "
+            "сломать. Положи кирку в хотбар.");
+      }
+      return true;
+    }
 
     auto cluster = findNearestCluster(*player->getPos(), mMinedPositions);
     if (cluster.empty()) {

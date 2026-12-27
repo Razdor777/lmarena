@@ -411,6 +411,7 @@ public:
   uint64_t mBotNextGm = 0;
   uint64_t mBotNextStep = 0;
   uint64_t mBotMinedAt = 0;
+  uint64_t mBotWarnAt = 0;    // чтобы предупреждения в чат не спамили
   int      mBotOres = 0;      // сколько руд отработано за включение
   std::string mBotStatus;
 
