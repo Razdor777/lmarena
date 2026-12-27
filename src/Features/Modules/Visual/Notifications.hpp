@@ -3,17 +3,17 @@
 #include <Features/Events/NotifyEvent.hpp>
 
 //
-// Notifications — минималистичные чёрные карточки с цветной полоской-акцентом.
+// Notifications — карточки-строки в углу экрана.
 //
-// Здесь сознательно НЕТ настроек цвета, свечения, шиммера, пульсации, углов,
-// плотности, анимаций и прочего. Всё это удалено вместе с блюром и двойными
-// тенями, которые и создавали лаги на каждом кадре.
+// Стиль этой версии: тонкая тёмная плашка со скруглением, слева — светящаяся
+// полоска-акцент в цвет события, в круге — знак события (рисуется примитивами,
+// без глифов шрифта), справа — заголовок и подпись, внизу — тонкая линия
+// оставшегося времени. По умолчанию — правый нижний угол.
 //
-// Осталось ровно четыре настройки: когда показывать, сколько держать и в каком
-// углу. Внешний вид фиксирован: сплошной чёрный, белый текст, серая подпись,
-// тонкая линия времени и цветная полоска-акцент слева (тип события — по её цвету:
-// мятная — включено, серая — выключено, янтарная — предупреждение, коралловая —
-// ошибка, холодная белая — инфо).
+// Всё намеренно дёшево: AddRectFilled / AddRect / AddCircleFilled / AddLine /
+// AddText. Никакого блюра, теней-блюра, шиммера и прочего, что ело кадры.
+// Тексты чистятся и меряются ОДИН раз при создании карточки, в кадре только
+// рисование.
 //
 class Notifications : public ModuleBase<Notifications> {
 public:
@@ -22,8 +22,7 @@ public:
         BottomRight,
     };
 
-    // Тип события. Пиктограмм больше нет — вместо них цветная полоска-акцент
-    // слева на карточке (цвет — accentColor в Notifications.cpp).
+    // Тип события. Цвет и знак — из него.
     enum class Icon {
         Success,
         Disabled,
@@ -35,10 +34,11 @@ public:
     BoolSetting mShowOnToggle = BoolSetting("Show on toggle", "Show a notification when a module is toggled", true);
     BoolSetting mShowOnJoin = BoolSetting("Show on join", "Show a notification when you join a server", true);
     NumberSetting mDuration = NumberSetting("Duration", "How long toggle / join notifications stay on screen", 3.f, 1.f, 10.f, 0.5f);
-    EnumSettingT<Position> mPosition = EnumSettingT<Position>("Position", "Which corner the cards appear in", Position::TopRight, "Top Right", "Bottom Right");
+    NumberSetting mMaxCards = NumberSetting("Max Cards", "How many cards can be on screen at once", 5.f, 1.f, 8.f, 1.f);
+    EnumSettingT<Position> mPosition = EnumSettingT<Position>("Position", "Which corner the cards appear in", Position::BottomRight, "Top Right", "Bottom Right");
 
     Notifications() : ModuleBase("Notifications", "Shows notifications on module toggle and other events", ModuleCategory::Visual, 0, true) {
-        addSettings(&mShowOnToggle, &mShowOnJoin, &mDuration, &mPosition);
+        addSettings(&mShowOnToggle, &mShowOnJoin, &mDuration, &mMaxCards, &mPosition);
 
         mNames = {
             {Lowercase, "notifications"},
@@ -58,21 +58,15 @@ public:
     void onNotifyEvent(class NotifyEvent& event);
 
 private:
-    // One card. Everything that can be precomputed is precomputed ONCE, when the
-    // card is created — the render loop must not allocate strings or re-parse
-    // colour codes every frame (that was a big part of the stutter).
-    //
-    // Карточка двухстрочная: заголовок (что случилось) и подпись (в каком
-    // состоянии / адрес сервера). Так же выглядят уведомления в дорогих
-    // клиентах, но здесь нет ни блюра, ни тени, ни иконок-глифов — только два
-    // прямоугольника, полоска-акцент и текст.
+    // Одна карточка. Всё, что можно посчитать заранее, считается один раз — в
+    // момент появления карточки: в кадре ни строк, ни §-кодов, ни CalcTextSize.
     struct Entry {
-        std::string title;      // already stripped of § codes
-        std::string subtitle;   // "enabled" / "disabled" / адрес сервера / ""
+        std::string title;
+        std::string subtitle;
         Icon        icon = Icon::Info;
         float       duration = 3.f;
-        float       life = 0.f;   // seconds on screen
-        float       width = 0.f;  // measured lazily on the first frame
+        float       life = 0.f;
+        float       width = 0.f;
         float       titleW = 0.f;
         float       subtitleW = 0.f;
     };

@@ -8,6 +8,7 @@
 #include <Features/Modules/Module.hpp>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <fstream>
 
 
@@ -26,6 +27,44 @@ public:
 
   // === Follow mode (TP to cluster and stay there) ===
   BoolSetting mFollow = BoolSetting("Follow", "Teleport to clusters and mine continuously without returning", false);
+
+  // === Человеческая скорость ломания ===
+  // Раньше блок снимался одним тиком: StartDestroyBlock -> StopDestroyBlock ->
+  // Destroy в одном пакете. Сервер это видит как «сломал мгновенно» и ставит
+  // флаг. Здесь блок ломается столько, сколько его ломает настоящий игрок с
+  // этим инструментом: старт, удержание (continue + замахи), потом удар.
+  BoolSetting mHumanBreak = BoolSetting(
+      "Human Break",
+      "Break blocks in real time with the real tool (no fast-break flags)",
+      true);
+
+  // === Bot: creative -> карман рядом с рудой -> survival -> копка -> creative ===
+  //
+  // Как это работает (по шагам):
+  //   1. Включил модуль с Bot — если мы в выживании, в чат уходит команда
+  //      смены режима (по умолчанию "gm"), и дальше ждём креатив.
+  //   2. В креативе руда ищется по всей Bot Range (никаких 60 блоков).
+  //   3. Нашли жилу — к цели НЕ прикасаемся: ломаем 2 соседних блока
+  //      (столбик в высоту) сбоку от руды. Руда остаётся целой, потому что в
+  //      креативе она всё равно не выпадет.
+  //   4. Телепортируемся ровно в этот карман: ноги на твёрдом полу, ничего не
+  //      задеваем — после выхода из креатива не застрянем и не получим урон.
+  //   5. В чат уходит та же команда ("gm") — мы в выживании.
+  //   6. Руда ломается как у обычного игрока: старт, удержание нужное время,
+  //      удар. Никакого буста скорости.
+  //   7. Снова "gm" — обратно в креатив, и к следующей цели. И так далее.
+  BoolSetting mBot = BoolSetting(
+      "Bot",
+      "Bot: keep creative, break a pocket next to the ore, TP in, go survival, "
+      "mine it like a player, back to creative",
+      false);
+  StringSetting mBotGm = StringSetting(
+      "Bot GameMode Cmd",
+      "Chat command that toggles creative/survival on your server", "gm");
+  NumberSetting mBotRange = NumberSetting(
+      "Bot Range",
+      "How far the bot searches for ores, blocks (no 60-block limit)", 96.f,
+      32.f, 512.f, 16.f);
 
   // === Auto Relocate ===
   // То, что раньше делалось руками: всё вокруг выкопано -> 2-3 раза
@@ -134,12 +173,15 @@ public:
             "Mine coal / iron / gold / diamond / emerald ores, auto-skip fakes",
             ModuleCategory::Player, 0, false) {
     addSettings(&mSpeed, &mStepDistance, &mSilentAccept, &mSwing,
-                &mVeinMiner, &mFollow, &mAutoRelocate, &mIdleTime, &mHopCount,
+                &mVeinMiner, &mFollow, &mHumanBreak, &mBot, &mBotGm, &mBotRange,
+                &mAutoRelocate, &mIdleTime, &mHopCount,
                 &mHopDelay, &mAutoDrop, &mOnlyExposedOres, &mPatternFilter,
                 &mClusters, &mCoal, &mIron, &mGold, &mDiamond, &mEmerald,
                 &mDebug, &mDumpSeen, &mVerifyTimeout, &mDrawBlocks, &mDrawPath,
                 &mDrawTarget, &mDrawCluster);
 
+    VISIBILITY_CONDITION(mBotGm, mBot.mValue);
+    VISIBILITY_CONDITION(mBotRange, mBot.mValue);
     VISIBILITY_CONDITION(mDumpSeen, mDebug.mValue);
     VISIBILITY_CONDITION(mIdleTime, mAutoRelocate.mValue);
     VISIBILITY_CONDITION(mHopCount, mAutoRelocate.mValue);
@@ -290,6 +332,15 @@ public:
   static constexpr int kScanRings = 5;    // ceil(76 / 16): дальше колец нет
   static constexpr int kScanPerTick = 16; // прочитанных подчанков за тик
 
+  // Дальность в обычном режиме — скрытый лимит 60 (дальше сервер не всегда
+  // доводит телепорт). В режиме Bot лимита нет: дальность берётся из Bot Range.
+  float mineReach() const { return mBot.mValue ? mBotRange.mValue : kMineReach; }
+  float scanReach() const { return mineReach() + 16.f; }
+  int   scanRings() const {
+    return static_cast<int>(std::ceil(scanReach() / 16.f));
+  }
+  int   scanPerTick() const { return mBot.mValue ? 64 : kScanPerTick; }
+
   ChunkPos mSearchCenter;
   ChunkPos mCurrentChunkPos;
   int mSubChunkIndex = 0;
@@ -327,6 +378,54 @@ public:
   int mFakeClusters = 0;
   int mClusterNo = 0; // сквозной номер кластера (для дампа)
   float mLastMineDist = -1.f; // дистанция до блока в последнем mineBlockAtPos
+
+  // =====================================================
+  // Bot — creative <-> survival вокруг руды
+  // =====================================================
+  enum class BotPhase {
+    None,
+    ToCreative,   // ждём креатив (в чат уходит Bot GameMode Cmd)
+    PickTarget,   // ищем руду по всей Bot Range и выбираем карман
+    ClearPocket,  // ломаем 2 соседних блока (саму руду не трогаем)
+    TeleportIn,   // встаём в карман: ноги на полу, урона не будет
+    ToSurvival,   // "gm" -> выживание
+    Mining,       // ломаем руду как обычный игрок
+    BackToCreative // дождались дропа -> "gm" -> креатив -> следующая цель
+  };
+
+  static constexpr uint64_t kBotGmDelayMs = 1200;  // между командами в чат
+  static constexpr uint64_t kBotStepMs = 140;      // между ломанием клеток
+  static constexpr uint64_t kBotGmTimeoutMs = 9000; // ждём смену режима
+  static constexpr int kBotGmTries = 4;
+  static constexpr uint64_t kBotLootMs = 500;      // дать дропу подобраться
+  static constexpr int kBotCellTries = 4;          // попыток сломать клетку
+
+  BotPhase mBotPhase = BotPhase::None;
+  BlockPos mBotTarget{};
+  BlockPos mBotFoot{};
+  int      mBotPocketFace = -1;
+  int      mBotPocketStep = 0;
+  int      mBotCellTries = 0;
+  int      mBotGmTries = 0;
+  uint64_t mBotAt = 0;        // начало фазы
+  uint64_t mBotNextGm = 0;
+  uint64_t mBotNextStep = 0;
+  uint64_t mBotMinedAt = 0;
+  int      mBotOres = 0;      // сколько руд отработано за включение
+  std::string mBotStatus;
+
+  static const char *botPhaseName(BotPhase p);
+  bool botTick(Actor *player, uint64_t now);   // true — тик забрал бот
+  void botReset(Actor *player);
+  void botAbort(Actor *player, const std::string &why);
+  bool botGm(uint64_t now, const char *why);
+  bool botFindPocket(const BlockPos &ore, Actor *player, BlockPos &foot,
+                     int &face);
+  bool botCellFree(const BlockPos &p);
+  bool botCellDangerous(const BlockPos &p);
+  void botTpTo(Actor *player, const glm::vec3 &to, const BlockPos &lookAt);
+  bool isAirAt(const BlockPos &p);
+  std::string blockNameAt(const BlockPos &p);
 
   // =====================================================
   // Drop verification — что реально упало в инвентарь после удара
@@ -367,6 +466,36 @@ public:
   PendingCheck mPending;
   int mClusterReal = 0, mClusterFake = 0, mClusterNoDrop = 0;
   uint64_t mLastInvFullWarn = 0;
+
+  // =====================================================
+  // BreakJob — блок ломается не мгновенно, а за реальное время
+  // =====================================================
+  //
+  // Пока задание активно, каждый тик уходит continue + замах (как у игрока,
+  // который держит кнопку), а когда время вышло — удар. Никакого «сломал за
+  // один пакет», из-за которого сервер и ставил флаги.
+  struct BreakJob {
+    bool active = false;
+    BlockPos pos{};
+    int face = -1;
+    int slot = -1;
+    int oldSlot = -1;
+    int ticksLeft = 0;
+    int ticksTotal = 0;
+    int swingAt = 0;
+    bool decides = false;   // первый блок кластера: от дропа зависит вся жила
+    bool verify = false;    // проверять дроп после удара
+    int seenId = 0;
+    InvSnapshot before;
+  };
+  BreakJob mBreak;
+
+  int  breakTicksFor(const BlockPos &pos, Actor *player);
+  bool startBreak(const BlockPos &pos, Actor *player, bool decides,
+                  bool verify);
+  void tickBreak(Actor *player, uint64_t now);
+  void finishBreak(Actor *player);
+  void cancelBreak(Actor *player);
 
   std::unordered_set<BlockPos> mMinedPositions;
 
@@ -598,7 +727,8 @@ public:
   std::shared_ptr<class MovePlayerPacket> createPacketForPos(glm::vec3 pos);
   void straightLineTP(glm::vec3 from, glm::vec3 to, bool saveForRender);
   // false — блок уже воздух / нечем ломать: пакеты не отправлены.
-  bool mineBlockAtPos(const BlockPos &pos, Actor *player);
+  // teleport = false — бот уже стоит там, куда надо (карман), лишний TP не нужен.
+  bool mineBlockAtPos(const BlockPos &pos, Actor *player, bool teleport = true);
 
   // usedSlots (необязательно) — сколько из 36 слотов занято.
   InvSnapshot getInventorySnapshot(int *usedSlots = nullptr);

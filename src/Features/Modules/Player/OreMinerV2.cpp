@@ -20,6 +20,7 @@
 #include <SDK/Minecraft/World/BlockSource.hpp>
 #include <SDK/Minecraft/World/Chunk/LevelChunk.hpp>
 #include <SDK/Minecraft/World/Chunk/SubChunkBlockStorage.hpp>
+#include <SDK/SigManager.hpp>
 
 #include <Utils/FileUtils.hpp>
 #include <Utils/GameUtils/ChatUtils.hpp>
@@ -869,7 +870,7 @@ OreMinerV2::findNearestCluster(glm::vec3 playerPos,
   BlockPos nearestPos;
   float nearestDist = FLT_MAX;
   bool found = false;
-  // Кластер берём, только если его ближний блок не дальше kMineReach (60).
+  // Кластер берём, только если его ближний блок не дальше mineReach() (60).
   // Остальные руды не трогаем — они ждут, пока игрок окажется ближе (Follow),
   // в статусе видно, сколько их «не достать». Ближе нечего — Auto Relocate.
   mOutOfReach = 0;
@@ -880,7 +881,7 @@ OreMinerV2::findNearestCluster(glm::vec3 playerPos,
     if (mBlacklistedPositions.contains(pos))
       continue;
     float d = glm::distance(playerPos, glm::vec3(pos) + glm::vec3(0.5f));
-    if (d > kMineReach) {
+    if (d > mineReach()) {
       mOutOfReach++;
       continue;
     }
@@ -1075,7 +1076,7 @@ void OreMinerV2::debugStop() {
           "§7[OreMinerV2] §fДистанция: дальше §e{}§f бл. nodrop §e{} из {}§f, "
           "ближе — {} из {} (копаю до {:.0f})",
           advice.limit, advice.farNo, advice.farAll, advice.nearNo,
-          advice.nearAll, kMineReach));
+          advice.nearAll, mineReach()));
   } else if (wroteSeen) {
     ChatUtils::displayClientMessage(
         "§7[OreMinerV2] §fDebug OFF: ни один блок не проверен (Dump Seen -> "
@@ -1157,7 +1158,7 @@ void OreMinerV2::debugNoteSettings() {
   if (!mDbgFile.is_open())
     return;
   mDbgFile << "# " << clockString() << " копаю до "
-           << static_cast<int>(kMineReach) << " бл., Step Distance: "
+           << static_cast<int>(mineReach()) << " бл., Step Distance: "
            << std::fixed << std::setprecision(1) << mStepDistance.mValue
            << ", Follow: " << (mFollow.mValue ? "on" : "off")
            << ", Auto Relocate: ";
@@ -1364,7 +1365,7 @@ void OreMinerV2::debugWriteDistanceSummary() {
     mDbgFile << "# nodrop заметно чаще дальше " << a.limit << " бл. (ближе: "
              << a.nearNo << " nodrop из " << a.nearAll << ", дальше: "
              << a.farNo << " из " << a.farAll << "), копаю до "
-             << static_cast<int>(kMineReach) << "\n";
+             << static_cast<int>(mineReach()) << "\n";
   else if (a.noDrops < 3 || mDbgDist.size() < 10)
     mDbgFile << "# порог nodrop: пока мало данных (nodrop: " << a.noDrops
              << ")\n";
@@ -1406,6 +1407,9 @@ void OreMinerV2::onEnable() {
   mSinceLastDrop.clear();
   mRetriedOnce.clear();
   cancelRelocation();
+  botReset(nullptr);
+  mBreak = BreakJob{};
+  mBotOres = 0;
   mHopTurn = 0;
   mEmptyRelocations = 0;
   mRelocations = 0;
@@ -1456,6 +1460,15 @@ void OreMinerV2::onDisable() {
   // с тем, что успело прийти (или unknown), пока файлы открыты.
   abortCheck();
 
+  // Недоделанное ломание и режим Bot закрываем до всего остального: нельзя
+  // оставить игрока в выживании в кармане с полупустым заданием.
+  {
+    auto player = ClientInstance::get()->getLocalPlayer();
+    botReset(player);
+    cancelBreak(player);
+    mBotOres = 0;
+  }
+
   mState = MineState::Idle;
   mCurrentCluster.clear();
   mCurrentClusterIdx = 0;
@@ -1497,7 +1510,7 @@ void OreMinerV2::onBlockChangedEvent(BlockChangedEvent &event) {
 
   float dist = glm::distance(glm::vec3(event.mBlockPos) + glm::vec3(0.5f),
                              *player->getPos());
-  if (dist > kScanReach)
+  if (dist > scanReach())
     return;
 
   if (mBlacklistedPositions.contains(event.mBlockPos))
@@ -1523,8 +1536,11 @@ void OreMinerV2::onBlockChangedEvent(BlockChangedEvent &event) {
 
 std::shared_ptr<MovePlayerPacket>
 OreMinerV2::createPacketForPos(glm::vec3 pos) {
-  auto player = ClientInstance::get()->getLocalPlayer();
+  auto ci = ClientInstance::get();
+  auto player = ci ? ci->getLocalPlayer() : nullptr;
+  if (!player) return nullptr;
   auto pkt = MinecraftPackets::createPacket<MovePlayerPacket>();
+  if (!pkt) return nullptr;
   pkt->mPos = pos;
   pkt->mPlayerID = player->getRuntimeID();
   pkt->mRot = {mRots.x, mRots.y};
@@ -1544,30 +1560,41 @@ OreMinerV2::createPacketForPos(glm::vec3 pos) {
 
 void OreMinerV2::straightLineTP(glm::vec3 from, glm::vec3 to,
                                 bool saveForRender) {
-  auto sender = ClientInstance::get()->getPacketSender();
+  auto ci = ClientInstance::get();
+  auto sender = ci ? ci->getPacketSender() : nullptr;
   if (!sender)
     return;
+
+  // Защита от «телепорта на 30000 блоков»: цепочка не длиннее kMaxTPPackets,
+  // на большом расстоянии шаг сам становится больше. Иначе один такой перелёт
+  // отправляет тысячи пакетов в одном тике.
+  constexpr int kMaxTPPackets = 128;
 
   float step = mStepDistance.mValue;
   glm::vec3 diff = to - from;
   float total = glm::length(diff);
 
+  if (!std::isfinite(total)) return;
+
   if (total < 0.01f) {
-    sender->sendToServer(createPacketForPos(to).get());
+    if (auto pkt = createPacketForPos(to)) sender->sendToServer(pkt.get());
     return;
   }
+
+  step = (std::max)(step, total / static_cast<float>(kMaxTPPackets));
 
   glm::vec3 dir = glm::normalize(diff);
   glm::vec3 cur = from;
   std::vector<glm::vec3> positions;
 
-  while (glm::distance(cur, to) > step) {
+  int guard = 0;
+  while (glm::distance(cur, to) > step && guard++ < kMaxTPPackets) {
     cur += dir * step;
     positions.push_back(cur);
-    sender->sendToServer(createPacketForPos(cur).get());
+    if (auto pkt = createPacketForPos(cur)) sender->sendToServer(pkt.get());
   }
   positions.push_back(to);
-  sender->sendToServer(createPacketForPos(to).get());
+  if (auto pkt = createPacketForPos(to)) sender->sendToServer(pkt.get());
 
   if (saveForRender) {
     mPacketPositions = positions;
@@ -2078,10 +2105,234 @@ void OreMinerV2::abortCheck() {
 }
 
 // =============================================================
+// BREAK JOB — ломаем блок за реальное время (как человек)
+// =============================================================
+//
+// Сервер смотрит не на «удобство клиента», а на время между
+// StartDestroyBlock и Destroy. Раньше блок снимался одним залпом пакетов в
+// одном тике — сервер и ставил флаг. Теперь: старт, удержание ровно столько
+// тиков, сколько на этот блок нужно этому инструменту (берём у самой игры:
+// GameMode::getDestroyRate), замахи и continue, и только потом удар.
+
+int OreMinerV2::breakTicksFor(const BlockPos &pos, Actor *player) {
+  auto ci = ClientInstance::get();
+  auto source = ci ? ci->getBlockSource() : nullptr;
+  if (!source || !player) return 4;
+
+  Block *block = source->getBlock(pos);
+  if (!block || !block->mLegacy) return 4;
+
+  // Скорость берём у самой игры. Если подпись GameMode::getDestroyRate в этом
+  // билде не нашлась (адрес 0), звать её нельзя — прыжок на нулевой адрес это
+  // краш, а не исключение, TRY_CALL тут не спасёт. Тогда берём разумную
+  // задержку «на глаз» (кирка по руде — меньше секунды).
+  float rate = 0.f;
+  if (SigManager::GameMode_getDestroyRate != 0) {
+    TRY_CALL([&]() {
+      if (auto gm = player->getGameMode())
+        rate = gm->getDestroyRate(*block);
+    });
+  }
+  if (!(rate > 0.0001f)) rate = 0.07f;
+
+  const int ticks = static_cast<int>(std::ceil(1.f / rate));
+  // 2 тика минимум: мгновенно не ломаем даже то, что ломается мгновенно.
+  return std::clamp(ticks, 2, 300);
+}
+
+bool OreMinerV2::startBreak(const BlockPos &pos, Actor *player, bool decides,
+                            bool verify) {
+  if (!player) return false;
+  auto ci = ClientInstance::get();
+  if (!ci) return false;
+  auto sender = ci->getPacketSender();
+  auto source = ci->getBlockSource();
+  if (!sender || !source) return false;
+
+  Block *block = source->getBlock(pos);
+  if (!block || !block->mLegacy || block->mLegacy->isAir()) return false;
+
+  auto supplies = player->getSupplies();
+  if (!supplies) return false;
+  auto container = supplies->getContainer();
+  if (!container) return false;
+
+  mBreak = BreakJob{};
+  mBreak.pos = pos;
+  mBreak.decides = decides;
+  mBreak.verify = verify;
+  mBreak.seenId = block->mLegacy->getBlockId();
+  mBreak.face = BlockUtils::getExposedFace(pos);
+  if (mBreak.face < 0 || mBreak.face > 5 || mBreak.face == -1) mBreak.face = 1;
+  mBreak.oldSlot = supplies->mSelectedSlot;
+  mBreak.slot = ItemUtils::getBestBreakingTool(block, true);
+  if (mBreak.slot < 0 || mBreak.slot > 8 || !container->getItem(mBreak.slot))
+    mBreak.slot = mBreak.oldSlot;
+  if (!container->getItem(mBreak.slot)) return false;
+
+  if (verify) mBreak.before = getInventorySnapshot();
+
+  // Смотрим на блок: удар «в пустоту» сервер тоже видит.
+  // (без списков через запятую: TRY_CALL — макрос, запятые в фигурных скобках
+  // он считает разделителями аргументов)
+  TRY_CALL([&]() {
+    const glm::vec2 rot = MathUtils::getRots(
+        *player->getPos(), AABB(glm::vec3(pos), glm::vec3(1.f, 1.f, 1.f)));
+    mRots.x = rot.x;
+    mRots.y = rot.y;
+    mRots.z = rot.y;
+  });
+
+  if (mBreak.slot != mBreak.oldSlot)
+    if (auto eq = PacketUtils::createMobEquipmentPacket(mBreak.slot))
+      sender->sendToServer(eq.get());
+
+  if (mSwing.mValue) player->swing();
+
+  // Старт ломания штатным путём игры: она сама пошлёт StartDestroyBlock и
+  // начнёт считать прогресс по этому блоку.
+  TRY_CALL([&]() { BlockUtils::startDestroyBlock(glm::vec3(pos), mBreak.face); });
+
+  mBreak.total = mBreak.ticksLeft = breakTicksFor(pos, player);
+  mBreak.swingAt = 5;
+  mBreak.active = true;
+  mLastBusyAt = NOW;
+  return true;
+}
+
+void OreMinerV2::tickBreak(Actor *player, uint64_t /*now*/) {
+  if (!mBreak.active || !player) return;
+
+  if (mBreak.ticksLeft > 0) {
+    --mBreak.ticksLeft;
+
+    if (--mBreak.swingAt <= 0) {
+      mBreak.swingAt = 5;
+      if (mSwing.mValue) player->swing();
+      // Продолжение ломания — как у игрока, который держит кнопку.
+      if (auto pkt = MinecraftPackets::createPacket<PlayerActionPacket>()) {
+        pkt->mPos = mBreak.pos;
+        pkt->mResultPos = mBreak.pos;
+        pkt->mFace = mBreak.face;
+        pkt->mAction = PlayerActionType::ContinueDestroyBlock;
+        pkt->mRuntimeId = player->getRuntimeID();
+        pkt->mtIsFromServerPlayerMovementSystem = false;
+        if (auto sender = ClientInstance::get()->getPacketSender())
+          sender->sendToServer(pkt.get());
+      }
+    }
+
+    bool out = false;
+    BlockPos bp = mBreak.pos;
+    const int face = mBreak.face;
+    TRY_CALL([&]() {
+      if (auto gm = player->getGameMode())
+        gm->continueDestroyBlock(bp, static_cast<unsigned>(face),
+                                 *player->getPos(), out);
+    });
+
+    if (mBreak.ticksLeft > 0) return;
+  }
+
+  finishBreak(player);
+}
+
+void OreMinerV2::finishBreak(Actor *player) {
+  if (!mBreak.active) return;
+
+  auto ci = ClientInstance::get();
+  auto sender = ci ? ci->getPacketSender() : nullptr;
+  auto source = ci ? ci->getBlockSource() : nullptr;
+  auto supplies = player ? player->getSupplies() : nullptr;
+  auto container = supplies ? supplies->getContainer() : nullptr;
+
+  const BlockPos pos = mBreak.pos;
+  const int face = mBreak.face;
+  const int slot = mBreak.slot;
+  const int oldSlot = mBreak.oldSlot;
+  const bool verify = mBreak.verify;
+  const bool decides = mBreak.decides;
+  const int seenId = mBreak.seenId;
+  InvSnapshot before = std::move(mBreak.before);
+  mBreak = BreakJob{}; // задание закрыто — дальше любые ранние return безопасны
+
+  if (mSwing.mValue && player) player->swing();
+
+  // Штатный удар: игра сама пошлёт Destroy и снимет блок локально.
+  TRY_CALL([&]() { BlockUtils::destroyBlock(glm::vec3(pos), face, false); });
+
+  // Не снялось (клиент не считал, что мы «держим кнопку») — добиваем пакетами.
+  // Старт уже ушёл раньше, поэтому по времени это всё равно честное ломание.
+  bool gone = false;
+  TRY_CALL([&]() {
+    Block *b = source ? source->getBlock(pos) : nullptr;
+    gone = (!b || !b->mLegacy || b->mLegacy->isAir());
+  });
+  if (!gone && sender && container) {
+    if (ItemStack *toolStack = container->getItem(slot)) {
+      if (auto st = MinecraftPackets::createPacket<PlayerActionPacket>()) {
+        st->mPos = pos;
+        st->mResultPos = pos;
+        st->mFace = face;
+        st->mAction = PlayerActionType::StopDestroyBlock;
+        st->mRuntimeId = player ? player->getRuntimeID() : 0;
+        st->mtIsFromServerPlayerMovementSystem = false;
+        sender->sendToServer(st.get());
+      }
+      if (auto tp = MinecraftPackets::createPacket<InventoryTransactionPacket>()) {
+        auto cit = std::make_unique<ItemUseInventoryTransaction>();
+        cit->mActionType = ItemUseInventoryTransaction::ActionType::Destroy;
+        cit->mSlot = slot;
+        cit->mItemInHand = NetworkItemStackDescriptor(*toolStack);
+        cit->mBlockPos = pos;
+        cit->mFace = face;
+        cit->mTargetBlockRuntimeId = 0;
+        cit->mPlayerPos = player ? *player->getPos() : glm::vec3(0.f);
+        cit->mClickPos = glm::vec3(0.5f, 1.0f, 0.5f);
+        tp->mTransaction = std::move(cit);
+        sender->sendToServer(tp.get());
+      }
+      TRY_CALL([&]() { BlockUtils::clearBlock(pos); });
+    }
+  }
+
+  if (sender && slot >= 0 && slot != oldSlot)
+    if (auto r = PacketUtils::createMobEquipmentPacket(oldSlot))
+      sender->sendToServer(r.get());
+
+  removeBlockIncremental(pos);
+  mCurrentTarget = pos;
+  mBlocksMined++;
+  mLastBusyAt = NOW;
+  mLastMinedAt = mLastBusyAt;
+
+  // Сломано, но дроп ещё не подтверждён — если сервер в это время блоки не
+  // ломал, trackNoDropStreak вернёт блок на перепроверку.
+  if (mSinceLastDrop.size() > 1024)
+    mSinceLastDrop.erase(mSinceLastDrop.begin(), mSinceLastDrop.begin() + 512);
+  mSinceLastDrop.push_back(pos);
+
+  if (verify && !mBot.mValue)
+    startCheck(pos, seenId, decides, std::move(before));
+}
+
+void OreMinerV2::cancelBreak(Actor *player) {
+  if (!mBreak.active) return;
+  const BlockPos pos = mBreak.pos;
+  if (player) {
+    TRY_CALL([&]() {
+      if (auto gm = player->getGameMode()) gm->stopDestroyBlock(pos);
+    });
+  }
+  mBreak = BreakJob{};
+}
+
+// =============================================================
 // MINE BLOCK — chain TP → destroy → chain TP back (optional)
 // =============================================================
 
-bool OreMinerV2::mineBlockAtPos(const BlockPos &pos, Actor *player) {
+bool OreMinerV2::mineBlockAtPos(const BlockPos &pos, Actor *player,
+                               bool teleport) {
   mJustDropped.clear();
   auto sender = ClientInstance::get()->getPacketSender();
   if (!sender) return false;
@@ -2101,13 +2352,21 @@ bool OreMinerV2::mineBlockAtPos(const BlockPos &pos, Actor *player) {
 
   int bestTool = ItemUtils::getBestBreakingTool(block, true);
   int oldSlot = supplies->mSelectedSlot;
+  // Слот вне 0..8 или пустой стак -> ломаем тем, что в руке: иначе
+  // NetworkItemStackDescriptor собирается из nullptr и всё падает.
+  if (bestTool < 0 || bestTool > 8 || !container->getItem(bestTool))
+    bestTool = oldSlot;
+  ItemStack *toolStack = container->getItem(bestTool);
+  if (!toolStack) return false;
+
   glm::vec3 pp = *player->getPos();
   glm::vec3 mp = glm::vec3(pos.x + 0.5f, pos.y + 2.62f, pos.z + 0.5f);
   // Дистанция «от меня до руды» — для дампа (d=) и совета по Max Distance.
   mLastMineDist = glm::distance(pp, glm::vec3(pos) + glm::vec3(0.5f));
 
-  // 1) TP to block
-  straightLineTP(pp, mp, true);
+  // 1) TP to block (бот уже стоит там, куда надо — ему не надо)
+  if (teleport)
+    straightLineTP(pp, mp, true);
 
   // 2) Equip
   if (bestTool != oldSlot) {
@@ -2143,7 +2402,7 @@ bool OreMinerV2::mineBlockAtPos(const BlockPos &pos, Actor *player) {
   auto cit = std::make_unique<ItemUseInventoryTransaction>();
   cit->mActionType = ItemUseInventoryTransaction::ActionType::Destroy;
   cit->mSlot = bestTool;
-  cit->mItemInHand = NetworkItemStackDescriptor(*container->getItem(bestTool));
+  cit->mItemInHand = NetworkItemStackDescriptor(*toolStack);
   cit->mBlockPos = pos;
   cit->mFace = face;
   cit->mTargetBlockRuntimeId = 0;
@@ -2162,8 +2421,10 @@ bool OreMinerV2::mineBlockAtPos(const BlockPos &pos, Actor *player) {
   // упадут там, а не под ноги (иначе автоподбор поднял бы их обратно).
   dropJunkHere(container);
 
-  // 8) TP back — только если Follow ВЫКЛЮЧЕН
-  if (!mFollow.mValue) {
+  // 8) TP back — только если Follow ВЫКЛЮЧЕН (и только если мы вообще уходили)
+  if (!teleport) {
+    // стоим на месте
+  } else if (!mFollow.mValue) {
     straightLineTP(mp, pp, false);
   } else {
     player->setPosition(mp);
@@ -2183,6 +2444,453 @@ bool OreMinerV2::mineBlockAtPos(const BlockPos &pos, Actor *player) {
   if (mSinceLastDrop.size() > 1024)
     mSinceLastDrop.erase(mSinceLastDrop.begin(), mSinceLastDrop.begin() + 512);
   mSinceLastDrop.push_back(pos);
+  return true;
+}
+
+// =============================================================
+// BOT — creative -> карман рядом с рудой -> survival -> копка -> creative
+// =============================================================
+//
+// По шагам (ровно как просили):
+//   1. ToCreative    — мы обязаны быть в креативе. Если мы в выживании, в чат
+//                      уходит команда (Bot GameMode Cmd, по умолчанию "gm").
+//   2. PickTarget    — руда ищется по ВСЕЙ Bot Range (сканер в боте читает
+//                      дальше, лимита 60 блоков нет) и берётся ближайшая.
+//   3. ClearPocket   — к руде не прикасаемся! Ломаем 2 блока столбиком СБОКУ
+//                      от неё (в креативе — можно мгновенно, дроп всё равно
+//                      не нужен). Руда остаётся целой.
+//   4. TeleportIn    — встаём ровно в этот карман: ноги на твёрдом полу,
+//                      скорость нулевая, вокруг воздух. Поэтому после выхода
+//                      из креатива не застрянем и не получим урон.
+//   5. ToSurvival    — "gm" в чат: мы в выживании.
+//   6. Mining        — руда ломается как у обычного игрока: старт, удержание
+//                      реальное время, удар (см. BREAK JOB).
+//   7. BackToCreative— дали дропу подобраться, "gm" обратно в креатив, и к
+//                      следующей руде. И так по кругу.
+//
+// Любая заминка (режим не переключился за kBotGmTimeoutMs, руду рядом ломать
+// нельзя) — бот аккуратно выключается с сообщением в чат, а не спамит gm.
+
+const char *OreMinerV2::botPhaseName(BotPhase p) {
+  switch (p) {
+  case BotPhase::None:
+    return "idle";
+  case BotPhase::ToCreative:
+    return "to creative";
+  case BotPhase::PickTarget:
+    return "searching";
+  case BotPhase::ClearPocket:
+    return "pocket";
+  case BotPhase::TeleportIn:
+    return "tp in";
+  case BotPhase::ToSurvival:
+    return "to survival";
+  case BotPhase::Mining:
+    return "mining";
+  case BotPhase::BackToCreative:
+    return "to creative";
+  }
+  return "idle";
+}
+
+bool OreMinerV2::isAirAt(const BlockPos &p) {
+  auto ci = ClientInstance::get();
+  auto source = ci ? ci->getBlockSource() : nullptr;
+  if (!source) return true;
+  Block *b = source->getBlock(p);
+  if (!b || !b->mLegacy) return true;
+  return b->mLegacy->isAir();
+}
+
+std::string OreMinerV2::blockNameAt(const BlockPos &p) {
+  auto ci = ClientInstance::get();
+  auto source = ci ? ci->getBlockSource() : nullptr;
+  if (!source) return {};
+  Block *b = source->getBlock(p);
+  if (!b || !b->mLegacy) return {};
+  std::string n;
+  TRY_CALL([&]() { n = b->mLegacy->mName; });
+  return toLowerAscii(n);
+}
+
+// Клетку кармана можно расчистить: она либо воздух, либо обычный ломаемый
+// блок. Вода/лава/бедрок/портал — нельзя.
+bool OreMinerV2::botCellFree(const BlockPos &p) {
+  auto ci = ClientInstance::get();
+  auto source = ci ? ci->getBlockSource() : nullptr;
+  if (!source) return false;
+  Block *b = source->getBlock(p);
+  if (!b || !b->mLegacy) return false;
+  if (b->mLegacy->isAir()) return true;
+
+  const std::string n = blockNameAt(p);
+  if (n.empty()) return true;
+  for (const char *bad : {"water", "lava", "fire", "bedrock", "barrier",
+                          "portal", "web", "cactus"})
+    if (n.find(bad) != std::string::npos) return false;
+  return true;
+}
+
+// Рядом с карманом не должно быть того, что бьёт: лава, огонь, магма, кактус.
+bool OreMinerV2::botCellDangerous(const BlockPos &p) {
+  static const BlockPos nbr[] = {{0, 0, 0},  {1, 0, 0},  {-1, 0, 0},
+                                 {0, 1, 0},  {0, -1, 0}, {0, 0, 1},
+                                 {0, 0, -1}};
+  for (const auto &d : nbr) {
+    const std::string n = blockNameAt(p + d);
+    if (n.empty()) continue;
+    for (const char *bad : {"lava", "fire", "magma", "cactus", "sweet_berry",
+                            "wither_rose", "powder_snow"})
+      if (n.find(bad) != std::string::npos) return true;
+  }
+  return false;
+}
+
+// Карман — столбик из 2 клеток, стоящий ВПЛОТНУЮ к руде сбоку. Сама руда в
+// карман не входит (проверяем явно), пол под ногами твёрдый, вокруг нет
+// источников урона.
+bool OreMinerV2::botFindPocket(const BlockPos &ore, Actor *player,
+                               BlockPos &foot, int &face) {
+  auto ci = ClientInstance::get();
+  auto source = ci ? ci->getBlockSource() : nullptr;
+  if (!source) return false;
+
+  struct Dir {
+    BlockPos d;
+    int face;
+  };
+  // Карман можно резать с любой стороны: справа, слева, спереди, сзади и
+  // сверху (тогда полом под ногами будет сама руда). Снизу нельзя — там была
+  // бы руда в клетке головы.
+  static const Dir dirs[] = {{{1, 0, 0}, 5},
+                             {{-1, 0, 0}, 4},
+                             {{0, 0, 1}, 3},
+                             {{0, 0, -1}, 2},
+                             {{0, 1, 0}, 1}};
+
+  const glm::vec3 pp = player ? *player->getPos() : glm::vec3(0.f);
+  float best = FLT_MAX;
+  bool found = false;
+
+  for (const auto &dir : dirs) {
+    const BlockPos f = ore + dir.d;              // ноги
+    const BlockPos h = f + BlockPos(0, 1, 0);    // голова
+    if (f == ore || h == ore) continue;          // руду не задеваем никогда
+
+    if (!botCellFree(f) || !botCellFree(h)) continue;
+
+    // Пол под ногами — твёрдый и не жидкость: иначе после выхода из креатива
+    // полетим вниз, и прилетит урон от падения.
+    const BlockPos below = f + BlockPos(0, -1, 0);
+    if (isAirAt(below)) continue;
+    const std::string bn = blockNameAt(below);
+    if (bn.find("water") != std::string::npos ||
+        bn.find("lava") != std::string::npos ||
+        bn.find("fire") != std::string::npos)
+      continue;
+
+    if (botCellDangerous(f) || botCellDangerous(h)) continue;
+
+    const float d = glm::distance(pp, glm::vec3(f) + glm::vec3(0.5f));
+    if (d < best) {
+      best = d;
+      foot = f;
+      face = dir.face;
+      found = true;
+    }
+  }
+  return found;
+}
+
+void OreMinerV2::botTpTo(Actor *player, const glm::vec3 &to,
+                         const BlockPos &lookAt) {
+  if (!player) return;
+  straightLineTP(*player->getPos(), to, true);
+  player->setPosition(to);
+  if (auto sv = player->getStateVectorComponent())
+    sv->mVelocity = glm::vec3(0.f);
+  TRY_CALL([&]() {
+    const glm::vec2 rot = MathUtils::getRots(
+        to, AABB(glm::vec3(lookAt), glm::vec3(1.f, 1.f, 1.f)));
+    mRots.x = rot.x;
+    mRots.y = rot.y;
+    mRots.z = rot.y;
+  });
+  // Свой телепорт — сторож координат не должен принять его за «сервер кинул».
+  OreMinerV2Impl::hiddenOwnHop(to);
+}
+
+bool OreMinerV2::botGm(uint64_t now, const char *why) {
+  if (now < mBotNextGm) return false;
+  mBotNextGm = now + kBotGmDelayMs;
+  ++mBotGmTries;
+  if (mBotGm.mValue.empty()) mBotGm.setValue("gm");
+  PacketUtils::sendChatMessage(mBotGm.mValue);
+  spdlog::info("[OreMinerV2][Bot] chat \"{}\" ({})", mBotGm.mValue, why);
+  return true;
+}
+
+void OreMinerV2::botReset(Actor *player) {
+  cancelBreak(player);
+  mBotPhase = BotPhase::None;
+  mBotTarget = {INT_MAX, INT_MAX, INT_MAX};
+  mBotFoot = {INT_MAX, INT_MAX, INT_MAX};
+  mBotPocketFace = -1;
+  mBotPocketStep = 0;
+  mBotCellTries = 0;
+  mBotGmTries = 0;
+  mBotAt = 0;
+  mBotNextGm = 0;
+  mBotNextStep = 0;
+  mBotMinedAt = 0;
+  mBotStatus.clear();
+}
+
+void OreMinerV2::botAbort(Actor *player, const std::string &why) {
+  spdlog::warn("[OreMinerV2][Bot] stop: {}", why);
+  ChatUtils::displayClientMessage("§7[OreMinerV2] §cBot выключен§7: {}", why);
+  botReset(player);
+  // Иначе бот продолжал бы дёргать чат и телепорты на каждом тике.
+  mBot.mValue = false;
+}
+
+bool OreMinerV2::botTick(Actor *player, uint64_t now) {
+  if (!player) return false;
+
+  int gt = -1;
+  TRY_CALL([&]() { gt = player->getGameType(); });
+  const bool creative = gt == 1;
+  const bool survival = gt == 0;
+
+  switch (mBotPhase) {
+  case BotPhase::None:
+    // Из обычного режима в бот: незаконченную проверку дропа и недоделанное
+    // ломание закрываем — дальше бот работает по своим фазам.
+    abortCheck();
+    cancelBreak(player);
+    mBotPhase = BotPhase::ToCreative;
+    mBotAt = now;
+    mBotGmTries = 0;
+    mBotNextGm = 0;
+    mBotStatus = "Bot: -> creative";
+    ChatUtils::displayClientMessage(
+        "§7[OreMinerV2] §bBot§7: включаюсь, режим §f{}§7", creative ? "креатив (уже)" : "креатив");
+    return true;
+
+  // ---------------------------------------------------------
+  case BotPhase::ToCreative: {
+    if (creative) {
+      mBotPhase = BotPhase::PickTarget;
+      mBotAt = now;
+      mBotGmTries = 0;
+      mBotStatus = "Bot: searching ore";
+      return true;
+    }
+    if (mBotGmTries >= kBotGmTries || now - mBotAt > kBotGmTimeoutMs) {
+      botAbort(player, "не переключило в креатив (проверь Bot GameMode Cmd)");
+      return true;
+    }
+    botGm(now, "в креатив");
+    return true;
+  }
+
+  // ---------------------------------------------------------
+  case BotPhase::PickTarget: {
+    if (!creative) {
+      mBotPhase = BotPhase::ToCreative;
+      mBotAt = now;
+      mBotGmTries = 0;
+      return true;
+    }
+    if (mBreak.active) cancelBreak(player);
+
+    auto cluster = findNearestCluster(*player->getPos(), mMinedPositions);
+    if (cluster.empty()) {
+      mBotStatus = "Bot: no ore in range";
+      maybeAutoRelocate(player, now); // если включён Auto Relocate — переедем
+      return true;
+    }
+
+    mBotTarget = cluster.front();
+    mCurrentCluster = cluster;
+    mCurrentClusterIdx = 0;
+    if (auto it = mFilteredBlocks.find(mBotTarget);
+        it != mFilteredBlocks.end())
+      mCurrentClusterOreId = it->second.block->mLegacy->getBlockId();
+
+    if (!botFindPocket(mBotTarget, player, mBotFoot, mBotPocketFace)) {
+      ChatUtils::displayClientMessage(
+          "§7[OreMinerV2] §eBot§7: рядом с рудой §f{} {} {}§7 нет места под "
+          "карман — пропускаю",
+          mBotTarget.x, mBotTarget.y, mBotTarget.z);
+      mMinedPositions.insert(mBotTarget);
+      return true;
+    }
+
+    mBotPocketStep = 0;
+    mBotCellTries = 0;
+    mBotPhase = BotPhase::ClearPocket;
+    mBotAt = now;
+    mBotNextStep = now;
+    mBotStatus = fmt::format("Bot: pocket at {} {} {}", mBotFoot.x, mBotFoot.y,
+                             mBotFoot.z);
+    spdlog::info("[OreMinerV2][Bot] ore {} {} {} -> pocket {} {} {}", mBotTarget.x,
+                 mBotTarget.y, mBotTarget.z, mBotFoot.x, mBotFoot.y, mBotFoot.z);
+    return true;
+  }
+
+  // ---------------------------------------------------------
+  case BotPhase::ClearPocket: {
+    if (!creative) {
+      mBotPhase = BotPhase::ToCreative;
+      mBotAt = now;
+      mBotGmTries = 0;
+      return true;
+    }
+    if (now < mBotNextStep) return true;
+
+    const BlockPos cell = mBotPocketStep == 0 ? mBotFoot : mBotFoot + BlockPos(0, 1, 0);
+
+    if (isAirAt(cell)) {
+      mBotCellTries = 0;
+      if (mBotPocketStep == 0) {
+        mBotPocketStep = 1;
+        mBotNextStep = now + kBotStepMs;
+        return true;
+      }
+      mBotPhase = BotPhase::TeleportIn;
+      mBotAt = now;
+      return true;
+    }
+
+    if (mBotCellTries >= kBotCellTries) {
+      ChatUtils::displayClientMessage(
+          "§7[OreMinerV2] §eBot§7: клетку кармана §f{} {} {}§7 сломать не "
+          "выходит — пропускаю руду",
+          cell.x, cell.y, cell.z);
+      mMinedPositions.insert(mBotTarget);
+      mBotPhase = BotPhase::PickTarget;
+      mBotAt = now;
+      mBotCellTries = 0;
+      return true;
+    }
+
+    // Встаём так, чтобы сервер видел нас рядом с клеткой, и ломаем её —
+    // саму руду не трогаем.
+    botTpTo(player, glm::vec3(cell.x + 0.5f, cell.y + 2.62f, cell.z + 0.5f),
+            mBotTarget);
+    if (mineBlockAtPos(cell, player, false)) {
+      mBotCellTries = 0;
+      mBotNextStep = now + kBotStepMs;
+    } else {
+      ++mBotCellTries;
+    }
+    return true;
+  }
+
+  // ---------------------------------------------------------
+  case BotPhase::TeleportIn: {
+    if (!creative) {
+      mBotPhase = BotPhase::ToCreative;
+      mBotAt = now;
+      mBotGmTries = 0;
+      return true;
+    }
+    // Ноги точно на уровне пола кармана, скорость сброшена — падать некуда.
+    const glm::vec3 to(mBotFoot.x + 0.5f, static_cast<float>(mBotFoot.y),
+                       mBotFoot.z + 0.5f);
+    botTpTo(player, to, mBotTarget);
+    mBotPhase = BotPhase::ToSurvival;
+    mBotAt = now;
+    mBotGmTries = 0;
+    mBotNextGm = now; // первую команду — сразу, без задержки
+    mBotStatus = "Bot: -> survival";
+    ChatUtils::displayClientMessage(
+        "§7[OreMinerV2] §bBot§7: карман готов (§f{} {} {}§7), выхожу в "
+        "выживание и ломаю руду как игрок",
+        mBotFoot.x, mBotFoot.y, mBotFoot.z);
+    return true;
+  }
+
+  // ---------------------------------------------------------
+  case BotPhase::ToSurvival: {
+    if (survival) {
+      mBotPhase = BotPhase::Mining;
+      mBotAt = now;
+      mBotStatus = "Bot: mining";
+      return true;
+    }
+    if (mBotGmTries >= kBotGmTries || now - mBotAt > kBotGmTimeoutMs) {
+      botAbort(player, "не удалось выйти в выживание");
+      return true;
+    }
+    botGm(now, "в выживание");
+    return true;
+  }
+
+  // ---------------------------------------------------------
+  case BotPhase::Mining: {
+    if (!survival && creative) {
+      // Режим кто-то вернул руками — креативом руду только испортим.
+      mBotPhase = BotPhase::ToSurvival;
+      mBotAt = now;
+      mBotGmTries = 0;
+      return true;
+    }
+    if (mBreak.active) {
+      tickBreak(player, now);
+      return true;
+    }
+    if (isAirAt(mBotTarget)) {
+      mBotPhase = BotPhase::BackToCreative;
+      mBotMinedAt = now;
+      mBotAt = now;
+      mBotGmTries = 0;
+      return true;
+    }
+    if (now - mBotAt > 20000) {
+      botAbort(player, "руда не ломается (сервер не принимает удары?)");
+      return true;
+    }
+    if (!startBreak(mBotTarget, player, false, false)) {
+      mBotPhase = BotPhase::BackToCreative;
+      mBotMinedAt = now;
+      mBotAt = now;
+      mBotGmTries = 0;
+    }
+    return true;
+  }
+
+  // ---------------------------------------------------------
+  case BotPhase::BackToCreative: {
+    if (now < mBotMinedAt + kBotLootMs) return true; // дропу надо упасть
+
+    if (creative) {
+      const bool broken = isAirAt(mBotTarget);
+      if (broken) {
+        mMinedPositions.insert(mBotTarget);
+        ++mBotOres;
+      } else {
+        ChatUtils::displayClientMessage(
+            "§7[OreMinerV2] §eBot§7: руда §f{} {} {}§7 осталась — пропускаю",
+            mBotTarget.x, mBotTarget.y, mBotTarget.z);
+        mMinedPositions.insert(mBotTarget);
+      }
+      mBotPhase = BotPhase::PickTarget;
+      mBotAt = now;
+      mBotGmTries = 0;
+      mBotStatus = "Bot: searching ore";
+      return true;
+    }
+    if (mBotGmTries >= kBotGmTries || now - mBotAt > kBotGmTimeoutMs) {
+      botAbort(player, "не удалось вернуться в креатив");
+      return true;
+    }
+    botGm(now, "обратно в креатив");
+    return true;
+  }
+  }
+
   return true;
 }
 
@@ -2279,7 +2987,7 @@ void OreMinerV2::maybeAutoRelocate(Actor *player, uint64_t now) {
   std::string why =
       fmt::format("нечего копать {:.1f} с", static_cast<double>(idle) / 1000.0);
   if (mOutOfReach > 0)
-    why += fmt::format(", дальше {} бл. ещё {}", static_cast<int>(kMineReach),
+    why += fmt::format(", дальше {} бл. ещё {}", static_cast<int>(mineReach()),
                        mOutOfReach);
   startRelocation(player, std::move(why), now);
 }
@@ -2291,6 +2999,8 @@ void OreMinerV2::startRelocation(Actor *player, std::string why,
     return;
   mRelocateNow.clear();
   abortCheck(); // сюда приходят уже без ожидающей проверки — на всякий случай
+  cancelBreak(player);
+  botReset(player);
 
   // Переезды подряд, после которых ничего не упало (стоп-кран). Считаются
   // дропы, а не сломанные блоки: блоки «ломаются» и тогда, когда сервер их
@@ -2516,24 +3226,24 @@ void OreMinerV2::onBaseTickEvent(BaseTickEvent &event) {
 
   // =================== SCANNING ===================
   // Спираль по чанкам вокруг игрока. Читаются только подчанки, где может быть
-  // руда в пределах досягаемости: чанк ближней точкой не дальше kScanReach
-  // по горизонтали и подчанк в пределах y ± kMineReach. Остальное
+  // руда в пределах досягаемости: чанк ближней точкой не дальше scanReach()
+  // по горизонтали и подчанк в пределах y ± mineReach(). Остальное
   // пропускается, не тратя бюджет тика, поэтому полный проход — пара секунд.
   {
     const glm::vec3 pp = *player->getPos();
     const int depth = source->getBuildDepth();
     const int numSub = (source->getBuildHeight() - depth) / 16;
     const int subLo = (std::max)(
-        0, static_cast<int>(std::floor((pp.y - kMineReach - depth) / 16.f)));
+        0, static_cast<int>(std::floor((pp.y - mineReach() - depth) / 16.f)));
     const int subHi = (std::min)(
         numSub - 1,
-        static_cast<int>(std::floor((pp.y + kMineReach - depth) / 16.f)));
-    int budget = kScanPerTick;
+        static_cast<int>(std::floor((pp.y + mineReach() - depth) / 16.f)));
+    int budget = scanPerTick();
     for (int guard = 0; budget > 0 && guard < 4096; guard++) {
       const int ring =
           (std::max)(std::abs(mCurrentChunkPos.x - mSearchCenter.x),
                      std::abs(mCurrentChunkPos.y - mSearchCenter.y));
-      if (ring > kScanRings) {
+      if (ring > scanRings()) {
         // Проход закончен. Первым полным считается тот, в котором у клиента
         // были все чанки в пределах досягаемости (или какие-то так и не
         // пришли за kScanGiveUpMs — тогда хватит и того, что есть).
@@ -2558,7 +3268,7 @@ void OreMinerV2::onBaseTickEvent(BaseTickEvent &event) {
       const float hx = pp.x - std::clamp(pp.x, cx0, cx0 + 16.f);
       const float hz = pp.z - std::clamp(pp.z, cz0, cz0 + 16.f);
       const float h2 = hx * hx + hz * hz;
-      if (h2 > kScanReach * kScanReach || subLo > subHi ||
+      if (h2 > scanReach() * scanReach() || subLo > subHi ||
           mSubChunkIndex > subHi) {
         mSubChunkIndex = numSub - 1; // весь чанк (или его остаток) — мимо
         moveToNext();
@@ -2570,7 +3280,7 @@ void OreMinerV2::onBaseTickEvent(BaseTickEvent &event) {
         LevelChunk *ch = nullptr;
         TRY_CALL([&]() { ch = source->getChunk(mCurrentChunkPos); });
         if (!ch) {
-          if (h2 <= kMineReach * kMineReach)
+          if (h2 <= mineReach() * mineReach())
             mPassMissing++;
           mSubChunkIndex = numSub - 1;
           moveToNext();
@@ -2594,6 +3304,24 @@ void OreMinerV2::onBaseTickEvent(BaseTickEvent &event) {
       updateClusters();
       mLastClusterUpdate = now;
     }
+  }
+
+  // =================== BOT ===================
+  // Режим Bot забирает тик целиком: у него свои фазы (креатив -> карман ->
+  // выживание -> копка -> креатив) и своя логика смены режима игры.
+  if (mBot.mValue) {
+    botTick(player, now);
+    return;
+  }
+  if (mBotPhase != BotPhase::None)
+    botReset(player);
+
+  // =================== BREAK JOB ===================
+  // Начатый блок доделываем всегда, даже если дальше сработала бы пауза или
+  // задержка Speed: иначе он остался бы полусломанным (и это тоже флаг).
+  if (mBreak.active) {
+    tickBreak(player, now);
+    return;
   }
 
   // =================== MINING ===================
@@ -2654,6 +3382,26 @@ void OreMinerV2::onBaseTickEvent(BaseTickEvent &event) {
     }
 
     const int seenId = fb->mLegacy->getBlockId();
+
+    // Новый кластер: свой номер в дампе и свои счётчики.
+    mClusterNo++;
+    mClusterReal = mClusterFake = mClusterNoDrop = 0;
+
+    if (mHumanBreak.mValue) {
+      // Ломаем за реальное время. Проверку дропа (первый блок кластера решает
+      // его судьбу) запускает finishBreak — уже после настоящего удара.
+      if (!startBreak(fp, player, true, true)) {
+        mMinedPositions.insert(fp);
+        mCurrentCluster.clear();
+        return;
+      }
+      mMinedPositions.insert(fp);
+      mCurrentClusterIdx = 1;
+      mState = MineState::Mining;
+      mTickDelay = 0;
+      return;
+    }
+
     InvSnapshot before = getInventorySnapshot();
     if (!mineBlockAtPos(fp, player)) {
       mMinedPositions.insert(fp);
@@ -2662,10 +3410,6 @@ void OreMinerV2::onBaseTickEvent(BaseTickEvent &event) {
     }
     mMinedPositions.insert(fp);
     mCurrentClusterIdx = 1;
-
-    // Новый кластер: свой номер в дампе и свои счётчики.
-    mClusterNo++;
-    mClusterReal = mClusterFake = mClusterNoDrop = 0;
 
     // Первый блок решает судьбу всего кластера — его проверяем всегда.
     startCheck(fp, seenId, true, std::move(before));
@@ -2713,11 +3457,23 @@ void OreMinerV2::onBaseTickEvent(BaseTickEvent &event) {
       const bool verify = mDebug.mValue || lastInCluster;
       Block *b = source->getBlock(p);
       const int seenId = (b && b->mLegacy) ? b->mLegacy->getBlockId() : 0;
-      InvSnapshot before;
-      if (verify)
-        before = getInventorySnapshot();
-      if (mineBlockAtPos(p, player) && verify)
-        startCheck(p, seenId, false, std::move(before));
+
+      if (mHumanBreak.mValue) {
+        // Задание на ломание: дальше его ведёт tickBreak, а вердикт по дропу
+        // выносит finishBreak.
+        if (startBreak(p, player, false, verify)) {
+          mMinedPositions.insert(p);
+          mCurrentClusterIdx++;
+          mTickDelay = 0;
+          return;
+        }
+      } else {
+        InvSnapshot before;
+        if (verify)
+          before = getInventorySnapshot();
+        if (mineBlockAtPos(p, player) && verify)
+          startCheck(p, seenId, false, std::move(before));
+      }
     }
     mMinedPositions.insert(p); // помечаем в любом случае, чтобы не застрять
     mCurrentClusterIdx++;
@@ -2797,6 +3553,8 @@ void OreMinerV2::onPacketInEvent(PacketInEvent &event) {
     std::lock_guard<std::recursive_mutex> lk(mMutex);
     abortCheck();
     cancelRelocation();
+    botReset(ClientInstance::get()->getLocalPlayer());
+    mBreak = BreakJob{};
     mState = MineState::Idle;
     mCurrentCluster.clear();
     mCurrentClusterIdx = 0;
@@ -2813,6 +3571,8 @@ void OreMinerV2::onPacketInEvent(PacketInEvent &event) {
       std::lock_guard<std::recursive_mutex> lk(mMutex);
       abortCheck();
       cancelRelocation();
+      botReset(ClientInstance::get()->getLocalPlayer());
+      mBreak = BreakJob{};
       mState = MineState::Idle;
       mCurrentCluster.clear();
       mCurrentClusterIdx = 0;
@@ -2862,7 +3622,7 @@ void OreMinerV2::onRenderEvent(RenderEvent &event) {
 
   if (wantEsp || wantDump) {
     glm::ivec3 pp = *player->getPos();
-    const float radSq = kMineReach * kMineReach; // что модуль будет копать
+    const float radSq = mineReach() * mineReach(); // что модуль будет копать
 
     std::vector<DebugRow> dumpRows;
     int rendered = 0;
@@ -2990,7 +3750,14 @@ void OreMinerV2::onRenderEvent(RenderEvent &event) {
                           mHopPhase == HopPhase::None &&
                           mState == MineState::Idle && !paused &&
                           !mPending.active;
-    if (recovering) {
+    if (mBot.mValue || mBotPhase != BotPhase::None) {
+      // Режим Bot: в статусе — фаза (креатив/карман/копка) и что происходит.
+      status = std::string("Bot: ") + botPhaseName(mBotPhase);
+      if (!mBotStatus.empty())
+        status += " | " + mBotStatus;
+      if (mBotOres > 0)
+        status += " | ores: " + std::to_string(mBotOres);
+    } else if (recovering) {
       status = OreMinerV2Impl::hiddenStatus(now);
     } else if (mHopPhase == HopPhase::Hopping) {
       status = "Relocating: hop " + std::to_string(mHopsDone) + "/" +
@@ -3011,7 +3778,7 @@ void OreMinerV2::onRenderEvent(RenderEvent &event) {
                                   " ores]";
         if (mOutOfReach > 0)
           status += " | " + std::to_string(mOutOfReach) + " out of reach (>" +
-                    std::to_string(static_cast<int>(kMineReach)) + ")";
+                    std::to_string(static_cast<int>(mineReach())) + ")";
         if (idleWait && reach == 0) {
           if (!mScanComplete) {
             status += " | scanning area";
@@ -3066,6 +3833,15 @@ void OreMinerV2::onRenderEvent(RenderEvent &event) {
 }
 
 std::string OreMinerV2::getSettingDisplay() {
+  if (mBot.mValue || mBotPhase != BotPhase::None) {
+    std::string b = std::string("Bot ") + botPhaseName(mBotPhase);
+    if (mBotOres > 0)
+      b += " (" + std::to_string(mBotOres) + ")";
+    return b;
+  }
+  if (mBreak.active)
+    return "break " + std::to_string(mBreak.ticksLeft) + "/" +
+           std::to_string(mBreak.ticksTotal);
   if (OreMinerV2Impl::hiddenRecovering())
     return "RTP";
   if (mHopPhase == HopPhase::Hopping)

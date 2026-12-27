@@ -26,7 +26,10 @@
 #include <Utils/MiscUtils/RenderUtils.hpp>
 #include <Utils/MiscUtils/ColorUtils.hpp>
 #include <Utils/StringUtils.hpp>
+
 #include <algorithm>
+#include <cmath>
+#include <limits>
 
 // =========================================================
 // ДЕТЕКЦИЯ "ЭТИМ ПРЕДМЕТОМ МОЖНО ПОСТАВИТЬ БЛОК"
@@ -112,80 +115,194 @@ namespace
         // 3) Известный предмет, ставящий блок (костёр и т.д.)
         return nameIsPlaceable(getStackName(stack));
     }
+
+    // Валяться в воздухе не должно: NaN/бесконечность в позиции — это либо
+    // кривой пакет, либо уже сломанный мир. Такую телепорт-цепочку не строим
+    // вообще (иначе цикл по расстоянию уходит в бесконечность).
+    bool finiteVec(const glm::vec3& v)
+    {
+        return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+    }
+
+    bool isAirBlock(BlockSource* source, const glm::ivec3& pos)
+    {
+        if (!source) return true;
+        Block* block = source->getBlock(pos);
+        if (!block || !block->mLegacy) return true;
+        return block->mLegacy->isAir();
+    }
+
+    // Пока объект жив — mIsTPing поднят. Любой ранний return из функции
+    // (а их теперь много: проверки на nullptr) сам сбрасывает флаг, и Silent
+    // Accept не остаётся «залипшим» на следующую сессию.
+    struct TpFlagGuard
+    {
+        bool& flag;
+        explicit TpFlagGuard(bool& f) : flag(f) { flag = true; }
+        ~TpFlagGuard() { flag = false; }
+    };
+}
+
+// =========================================================
+// СБРОС СОСТОЯНИЯ
+// =========================================================
+
+void RegionFill::resetState(bool clearQueues)
+{
+    mState          = State::Idle;
+    mIsTPing        = false;
+    mClearIndex     = 0;
+    mFillIndex      = 0;
+    mBlocksCleared  = 0;
+    mBlocksPlaced   = 0;
+    mPassPlaced     = 0;
+    mTotalToClear   = 0;
+    mTotalToFill    = 0;
+    mLastActionTime = 0;
+    mStartTime      = 0;
+    mLastNoBlocksWarn = 0;
+    mAbortPending   = false;
+    mAbortReason.clear();
+
+    if (clearQueues)
+    {
+        mClearQueue.clear();
+        mFillQueue.clear();
+        mClearQueue.shrink_to_fit();
+        mFillQueue.shrink_to_fit();
+    }
+
+    std::lock_guard<std::mutex> lk(mMutex);
+    mPacketPositions.clear();
+    mLastPathTime = 0;
+}
+
+void RegionFill::requestAbort(const std::string& reason)
+{
+    mAbortPending = true;
+    mAbortReason  = reason;
 }
 
 // =========================================================
 // ENABLE / DISABLE
 // =========================================================
+//
+// Порядок важен: сначала всё проверяем и только потом вешаем слушатели.
+// Если проверка не прошла — модуль выключается «как есть», без слушателей,
+// которые потом дёргались бы на уже освобождённом состоянии (прошлая версия
+// именно так и падала при выключении-включении).
 
 void RegionFill::onEnable()
 {
-    gFeatureManager->mDispatcher->listen<BaseTickEvent,  &RegionFill::onBaseTickEvent>(this);
-    gFeatureManager->mDispatcher->listen<PacketOutEvent, &RegionFill::onPacketOutEvent,
-        nes::event_priority::ABSOLUTE_LAST>(this);
-    gFeatureManager->mDispatcher->listen<PacketInEvent,  &RegionFill::onPacketInEvent>(this);
-    gFeatureManager->mDispatcher->listen<RenderEvent,    &RegionFill::onRenderEvent>(this);
+    resetState(true);
 
-    auto player = ClientInstance::get()->getLocalPlayer();
-    if (!player) {
+    auto ci = ClientInstance::get();
+    if (!ci)
+    {
+        setEnabled(false);
+        return;
+    }
+
+    auto player = ci->getLocalPlayer();
+    if (!player)
+    {
         ChatUtils::displayClientMessage("§cYou must be in a world!");
         setEnabled(false);
         return;
     }
 
-    if (auto supplies = player->getSupplies())
-        mHeldSlot = supplies->mSelectedSlot;
-    else
-        mHeldSlot = -1;
+    auto source = ci->getBlockSource();
+    if (!source)
+    {
+        ChatUtils::displayClientMessage("§cWorld is not loaded yet — try again in a second.");
+        setEnabled(false);
+        return;
+    }
+
+    auto supplies = player->getSupplies();
+    if (!supplies)
+    {
+        ChatUtils::displayClientMessage("§cInventory is not ready — try again in a second.");
+        setEnabled(false);
+        return;
+    }
+
+    mHeldSlot    = supplies->mSelectedSlot;
+    if (mHeldSlot < 0 || mHeldSlot > 8) mHeldSlot = -1;
+    mWorldSource = source;
 
     if (mDebug.mValue) dumpHotbar();
 
-    if (!hasValidSelection()) {
+    if (!hasValidSelection())
+    {
         ChatUtils::displayClientMessage("§cSet pos1 and pos2 first! (.spos1 / .spos2)");
         setEnabled(false);
         return;
     }
 
-    auto rot = player->getActorRotationComponent();
-    if (rot) mRots = {rot->mPitch, rot->mYaw, rot->mYaw};
+    if (auto rot = player->getActorRotationComponent())
+        mRots = { rot->mPitch, rot->mYaw, rot->mYaw };
 
-    mBlocksCleared = 0;
-    mBlocksPlaced  = 0;
-    mClearIndex    = 0;
-    mFillIndex     = 0;
-    mIsTPing       = false;
-    mStartTime     = NOW;
-    mLastNoBlocksWarn = 0;
-
+    glm::ivec3 sz = getSelectionMax() - getSelectionMin() + glm::ivec3(1);
+    const long long volume = static_cast<long long>(sz.x) * sz.y * sz.z;
+    if (volume <= 0)
     {
-        std::lock_guard<std::mutex> lk(mMutex);
-        mPacketPositions.clear();
+        ChatUtils::displayClientMessage("§cSelection is empty (pos1 == pos2?).");
+        setEnabled(false);
+        return;
+    }
+    if (volume > kMaxVolume)
+    {
+        ChatUtils::displayClientMessage(
+            "§cRegion too big: §f{}§c blocks (max §f{}§c).",
+            volume, kMaxVolume);
+        setEnabled(false);
+        return;
     }
 
-    buildQueues();
+    if (!buildQueues())
+    {
+        ChatUtils::displayClientMessage("§cCould not read the region — world not ready?");
+        setEnabled(false);
+        return;
+    }
 
-    glm::ivec3 sz     = getSelectionMax() - getSelectionMin() + glm::ivec3(1);
-    int        volume = sz.x * sz.y * sz.z;
-
-    if (mClearFirst.mValue && !mClearQueue.empty()) {
+    if (mClearFirst.mValue && !mClearQueue.empty())
+    {
         ChatUtils::displayClientMessage(
             "§eRegionFill: §f{}x{}x{} §e(§f{} §evolume)", sz.x, sz.y, sz.z, volume);
         ChatUtils::displayClientMessage(
             "§eClearing §f{} §eblocks, then filling §f{}", mTotalToClear, mTotalToFill);
         if (findAnyPlaceableSlot() == -1)
-            ChatUtils::displayClientMessage("§7(no placeable blocks in hotbar yet — add some before clearing finishes)");
+            ChatUtils::displayClientMessage(
+                "§7(no placeable blocks in hotbar yet — add some before clearing finishes)");
         mState = State::Clearing;
-    } else {
-        if (findAnyPlaceableSlot() == -1) {
+    }
+    else
+    {
+        if (findAnyPlaceableSlot() == -1)
+        {
             ChatUtils::displayClientMessage("§cNo placeable blocks in hotbar!");
-            ChatUtils::displayClientMessage("§7Tip: enable §fUse Held Slot §7or §fDebug §7to see what the module detects.");
+            ChatUtils::displayClientMessage(
+                "§7Tip: enable §fUse Held Slot §7or §fDebug §7to see what the module detects.");
             setEnabled(false);
             return;
         }
         ChatUtils::displayClientMessage(
-            "§aRegionFill: §f{}x{}x{} §a— filling §f{} §ablocks", sz.x, sz.y, sz.z, mTotalToFill);
+            "§aRegionFill: §f{}x{}x{} §a— filling §f{} §ablocks{}",
+            sz.x, sz.y, sz.z, mTotalToFill,
+            mNearestFirst.mValue ? "§7 (from the nearest block)" : "");
         mState = State::Filling;
     }
+
+    mStartTime      = NOW;
+    mLastActionTime = 0;
+
+    gFeatureManager->mDispatcher->listen<BaseTickEvent,  &RegionFill::onBaseTickEvent>(this);
+    gFeatureManager->mDispatcher->listen<PacketOutEvent, &RegionFill::onPacketOutEvent,
+        nes::event_priority::ABSOLUTE_LAST>(this);
+    gFeatureManager->mDispatcher->listen<PacketInEvent,  &RegionFill::onPacketInEvent>(this);
+    gFeatureManager->mDispatcher->listen<RenderEvent,    &RegionFill::onRenderEvent>(this);
 }
 
 void RegionFill::onDisable()
@@ -195,17 +312,16 @@ void RegionFill::onDisable()
     gFeatureManager->mDispatcher->deafen<PacketInEvent,  &RegionFill::onPacketInEvent>(this);
     gFeatureManager->mDispatcher->deafen<RenderEvent,    &RegionFill::onRenderEvent>(this);
 
-    if (mState != State::Idle) {
-        uint64_t elapsed = (NOW - mStartTime) / 1000;
+    if (mState != State::Idle && mStartTime != 0)
+    {
+        const uint64_t elapsed = (NOW - mStartTime) / 1000;
         ChatUtils::displayClientMessage(
             "§eStopped: §f{} §eplaced, §f{} §ecleared in §f{}s",
             mBlocksPlaced, mBlocksCleared, elapsed);
     }
 
-    mState   = State::Idle;
-    mIsTPing = false;
-    mClearQueue.clear();
-    mFillQueue.clear();
+    resetState(true);
+    mWorldSource = nullptr;
 }
 
 // =========================================================
@@ -237,37 +353,67 @@ glm::ivec3 RegionFill::getSelectionMax()
 // BUILD QUEUES
 // =========================================================
 
-void RegionFill::buildQueues()
+bool RegionFill::buildQueues()
 {
     mClearQueue.clear();
     mFillQueue.clear();
+    mClearIndex = mFillIndex = 0;
+    mTotalToClear = mTotalToFill = 0;
 
-    auto source = ClientInstance::get()->getBlockSource();
-    if (!source) return;
+    auto source = ClientInstance::get() ? ClientInstance::get()->getBlockSource() : nullptr;
+    if (!source) return false;
 
-    glm::ivec3 mn = getSelectionMin();
-    glm::ivec3 mx = getSelectionMax();
+    const glm::ivec3 mn = getSelectionMin();
+    const glm::ivec3 mx = getSelectionMax();
+
+    const long long volume = static_cast<long long>(mx.x - mn.x + 1) *
+                             (mx.y - mn.y + 1) * (mx.z - mn.z + 1);
+    if (volume <= 0 || volume > kMaxVolume) return false;
+
+    mClearQueue.reserve(static_cast<size_t>(volume));
+    mFillQueue.reserve(static_cast<size_t>(volume));
 
     for (int y = mx.y; y >= mn.y; y--)
     for (int x = mn.x; x <= mx.x; x++)
     for (int z = mn.z; z <= mx.z; z++)
     {
-        glm::ivec3 pos(x, y, z);
-        Block* block = source->getBlock(x, y, z);
+        const glm::ivec3 pos(x, y, z);
 
-        bool isAir = true;
-        if (block && block->mLegacy) isAir = block->mLegacy->isAir();
-
-        if (!isAir && mClearFirst.mValue) mClearQueue.push_back(pos);
+        if (!isAirBlock(source, pos) && mClearFirst.mValue)
+            mClearQueue.push_back(pos);
         mFillQueue.push_back(pos);
     }
-
-    std::reverse(mFillQueue.begin(), mFillQueue.end());
 
     mTotalToClear = static_cast<int>(mClearQueue.size());
     mTotalToFill  = static_cast<int>(mFillQueue.size());
     mClearIndex   = 0;
     mFillIndex    = 0;
+    return true;
+}
+
+// Кладёт самый близкий к игроку блок из очереди на позицию `from`, чтобы его
+// обработать следующим. Смотрим не всю очередь, а первые kNearestScan
+// оставшихся — этого достаточно, чтобы идти «от себя наружу», и не тратить
+// кадр на обход сотен тысяч записей.
+void RegionFill::takeNearest(std::vector<glm::ivec3>& queue, size_t from, const glm::vec3& pos)
+{
+    if (from + 1 >= queue.size()) return;
+
+    const size_t last = std::min(queue.size(), from + kNearestScan);
+    size_t best = from;
+    float  bestDist = std::numeric_limits<float>::max();
+
+    for (size_t i = from; i < last; i++)
+    {
+        const glm::vec3 d = glm::vec3(queue[i]) + glm::vec3(0.5f) - pos;
+        const float dist  = glm::dot(d, d);
+        if (dist < bestDist)
+        {
+            bestDist = dist;
+            best     = i;
+        }
+    }
+    if (best != from) std::swap(queue[from], queue[best]);
 }
 
 // =========================================================
@@ -281,7 +427,7 @@ bool RegionFill::isPlaceableBlock(ItemStack* stack)
 
 void RegionFill::dumpHotbar()
 {
-    auto player = ClientInstance::get()->getLocalPlayer();
+    auto player = ClientInstance::get() ? ClientInstance::get()->getLocalPlayer() : nullptr;
     if (!player) return;
     auto supplies = player->getSupplies();
     if (!supplies) return;
@@ -292,7 +438,8 @@ void RegionFill::dumpHotbar()
     for (int i = 0; i < 9; i++)
     {
         ItemStack* s = container->getItem(i);
-        if (!s || !s->mItem) {
+        if (!s || !s->mItem || !s->getItem())
+        {
             ChatUtils::displayClientMessage("§7[{}] empty", i);
             continue;
         }
@@ -306,7 +453,7 @@ void RegionFill::dumpHotbar()
 
 int RegionFill::findAnyPlaceableSlot()
 {
-    auto player = ClientInstance::get()->getLocalPlayer();
+    auto player = ClientInstance::get() ? ClientInstance::get()->getLocalPlayer() : nullptr;
     if (!player) return -1;
     auto supplies = player->getSupplies();
     if (!supplies) return -1;
@@ -331,7 +478,7 @@ int RegionFill::findMixedSlot()
 {
     if (mUseHeldSlot.mValue) return findAnyPlaceableSlot();
 
-    auto player = ClientInstance::get()->getLocalPlayer();
+    auto player = ClientInstance::get() ? ClientInstance::get()->getLocalPlayer() : nullptr;
     if (!player) return findAnyPlaceableSlot();
     auto supplies = player->getSupplies();
     if (!supplies) return findAnyPlaceableSlot();
@@ -341,11 +488,13 @@ int RegionFill::findMixedSlot()
     std::vector<int> slots;
     std::vector<std::string> seenNames;
 
-    for (int i = 0; i < 9; i++) {
+    for (int i = 0; i < 9; i++)
+    {
         ItemStack* stack = container->getItem(i);
         if (!isPlaceableBlock(stack)) continue;
 
-        if (mDiverseOnly.mValue) {
+        if (mDiverseOnly.mValue)
+        {
             std::string blockName = getStackName(stack);
             bool duplicate = false;
             for (const auto& n : seenNames)
@@ -364,16 +513,20 @@ int RegionFill::findMixedSlot()
 // TP
 // =========================================================
 
-std::shared_ptr<MovePlayerPacket> RegionFill::createPacketForPos(glm::vec3 pos)
+std::shared_ptr<MovePlayerPacket> RegionFill::createPacketForPos(glm::vec3 pos, bool onGround)
 {
-    auto player = ClientInstance::get()->getLocalPlayer();
-    auto pkt    = MinecraftPackets::createPacket<MovePlayerPacket>();
+    auto pkt = MinecraftPackets::createPacket<MovePlayerPacket>();
+    if (!pkt) return nullptr;
+
+    auto player = ClientInstance::get() ? ClientInstance::get()->getLocalPlayer() : nullptr;
+    if (!player) return nullptr;
+
     pkt->mPos              = pos;
     pkt->mPlayerID         = player->getRuntimeID();
-    pkt->mRot              = {mRots.x, mRots.y};
+    pkt->mRot              = { mRots.x, mRots.y };
     pkt->mYHeadRot         = mRots.z;
     pkt->mResetPosition    = PositionMode::Teleport;
-    pkt->mOnGround         = true;
+    pkt->mOnGround         = onGround;
     pkt->mRidingID         = -1;
     pkt->mCause            = TeleportationCause::Unknown;
     pkt->mSourceEntityType = ActorType::Player;
@@ -381,34 +534,51 @@ std::shared_ptr<MovePlayerPacket> RegionFill::createPacketForPos(glm::vec3 pos)
     return pkt;
 }
 
+// Цепочка телепорт-пакетов, как у .tp. Длина цепочки ограничена
+// kMaxTPPackets: на большом расстоянии шаг сам становится больше. Раньше
+// перелёт «игрок -> регион» на 30000 блоков превращался в 3750 пакетов за
+// один тик (а потом ещё столько же обратно) — игра просто умирала.
 void RegionFill::straightLineTP(glm::vec3 from, glm::vec3 to, bool saveForRender)
 {
-    auto sender = ClientInstance::get()->getPacketSender();
+    auto ci = ClientInstance::get();
+    if (!ci) return;
+    auto sender = ci->getPacketSender();
     if (!sender) return;
+    if (!finiteVec(from) || !finiteVec(to)) return;
 
-    float step = mStepDistance.mValue;
     float dist = glm::length(to - from);
-
-    if (dist < 0.01f) {
-        sender->sendToServer(createPacketForPos(to).get());
+    if (dist < 0.01f)
+    {
+        auto pkt = createPacketForPos(to);
+        if (pkt) sender->sendToServer(pkt.get());
         return;
     }
 
-    glm::vec3              dir = glm::normalize(to - from);
-    glm::vec3              cur = from;
-    std::vector<glm::vec3> positions;
+    float step = std::max(mStepDistance.mValue, 0.5f);
+    // Укрупняем шаг, чтобы уложиться в лимит пакетов.
+    step = std::max(step, dist / static_cast<float>(kMaxTPPackets));
 
-    while (glm::distance(cur, to) > step) {
+    const glm::vec3 dir = (to - from) / dist;
+    glm::vec3 cur = from;
+
+    std::vector<glm::vec3> positions;
+    positions.reserve(static_cast<size_t>(std::min<int>(kMaxTPPackets + 1,
+        static_cast<int>(dist / step) + 1)));
+
+    int guard = 0;
+    while (glm::distance(cur, to) > step && guard++ < kMaxTPPackets)
+    {
         cur += dir * step;
         positions.push_back(cur);
-        sender->sendToServer(createPacketForPos(cur).get());
+        if (auto pkt = createPacketForPos(cur)) sender->sendToServer(pkt.get());
     }
     positions.push_back(to);
-    sender->sendToServer(createPacketForPos(to).get());
+    if (auto pkt = createPacketForPos(to)) sender->sendToServer(pkt.get());
 
-    if (saveForRender) {
+    if (saveForRender)
+    {
         std::lock_guard<std::mutex> lk(mMutex);
-        mPacketPositions = positions;
+        mPacketPositions = std::move(positions);
         mLastPathTime    = NOW;
     }
 }
@@ -417,48 +587,64 @@ void RegionFill::straightLineTP(glm::vec3 from, glm::vec3 to, bool saveForRender
 // BREAK BLOCK
 // =========================================================
 
-void RegionFill::breakBlockAtPos(glm::ivec3 pos, Actor* player)
+void RegionFill::breakBlockAtPos(glm::ivec3 pos, Actor* player, BlockSource* source)
 {
-    auto sender = ClientInstance::get()->getPacketSender();
-    auto source = ClientInstance::get()->getBlockSource();
-    if (!sender || !source) return;
+    if (!player || !source) return;
+
+    auto ci = ClientInstance::get();
+    if (!ci) return;
+    auto sender = ci->getPacketSender();
+    if (!sender) return;
 
     Block* block = source->getBlock(pos);
     if (!block || !block->mLegacy || block->mLegacy->isAir()) return;
 
+    auto supplies = player->getSupplies();
+    if (!supplies) return;
+    auto container = supplies->getContainer();
+    if (!container) return;
+
     int face = BlockUtils::getExposedFace(pos);
-    if (face == -1) face = 1;
+    if (face < 0 || face > 5) face = 1;
 
-    auto supplies  = player->getSupplies();
-    auto container = supplies ? supplies->getContainer() : nullptr;
-    if (!supplies || !container) return;
-
-    int oldSlot  = supplies->mSelectedSlot;
+    const int oldSlot = supplies->mSelectedSlot;
     int bestTool = ItemUtils::getBestBreakingTool(block, false);
+    if (bestTool < 0 || bestTool > 35) bestTool = oldSlot;
 
-    glm::vec3 playerPos = *player->getPos();
-    glm::vec3 standPos  = glm::vec3(pos.x + 0.5f, pos.y + 2.62f, pos.z + 0.5f);
+    // Без предмета в руке дескриптор делать не из чего — ломаем тем, что есть,
+    // но пакет не собираем из nullptr (раньше это и было падение).
+    ItemStack* toolStack = container->getItem(bestTool);
+    if (!toolStack)
+    {
+        bestTool  = oldSlot;
+        toolStack = container->getItem(bestTool);
+    }
+    if (!toolStack) return;
 
-    mIsTPing = true;
+    const glm::vec3 playerPos = *player->getPos();
+    const glm::vec3 standPos  = glm::vec3(pos.x + 0.5f, pos.y + 2.62f, pos.z + 0.5f);
+
+    TpFlagGuard tp(mIsTPing);
     straightLineTP(playerPos, standPos, true);
 
     if (bestTool != oldSlot)
-        sender->sendToServer(PacketUtils::createMobEquipmentPacket(bestTool).get());
+        if (auto eq = PacketUtils::createMobEquipmentPacket(bestTool))
+            sender->sendToServer(eq.get());
 
     if (mSwing.mValue) player->swing();
 
+    if (auto pkt = MinecraftPackets::createPacket<PlayerActionPacket>())
     {
-        auto pkt = MinecraftPackets::createPacket<PlayerActionPacket>();
         pkt->mPos        = pos;
         pkt->mResultPos  = pos;
         pkt->mFace       = face;
-        pkt->mAction     = static_cast<PlayerActionType>(0);
+        pkt->mAction     = PlayerActionType::StartDestroyBlock;
         pkt->mRuntimeId  = player->getRuntimeID();
         pkt->mtIsFromServerPlayerMovementSystem = false;
         sender->sendToServer(pkt.get());
     }
+    if (auto pkt = MinecraftPackets::createPacket<PlayerActionPacket>())
     {
-        auto pkt = MinecraftPackets::createPacket<PlayerActionPacket>();
         pkt->mPos        = pos;
         pkt->mResultPos  = pos;
         pkt->mFace       = face;
@@ -467,77 +653,91 @@ void RegionFill::breakBlockAtPos(glm::ivec3 pos, Actor* player)
         pkt->mtIsFromServerPlayerMovementSystem = false;
         sender->sendToServer(pkt.get());
     }
+    if (auto txn = MinecraftPackets::createPacket<InventoryTransactionPacket>())
     {
-        auto txn = MinecraftPackets::createPacket<InventoryTransactionPacket>();
         auto cit = std::make_unique<ItemUseInventoryTransaction>();
         cit->mActionType           = ItemUseInventoryTransaction::ActionType::Destroy;
         cit->mSlot                 = bestTool;
-        cit->mItemInHand           = NetworkItemStackDescriptor(*container->getItem(bestTool));
+        cit->mItemInHand           = NetworkItemStackDescriptor(*toolStack);
         cit->mBlockPos             = pos;
         cit->mFace                 = face;
         cit->mTargetBlockRuntimeId = 0;
         cit->mPlayerPos            = standPos;
-        cit->mClickPos             = {0.5f, 1.0f, 0.5f};
+        cit->mClickPos             = { 0.5f, 1.0f, 0.5f };
         txn->mTransaction          = std::move(cit);
         sender->sendToServer(txn.get());
     }
 
     if (bestTool != oldSlot)
-        sender->sendToServer(PacketUtils::createMobEquipmentPacket(oldSlot).get());
+        if (auto eq = PacketUtils::createMobEquipmentPacket(oldSlot))
+            sender->sendToServer(eq.get());
 
     TRY_CALL([&]() { BlockUtils::clearBlock(pos); });
 
     straightLineTP(standPos, playerPos, false);
-    mIsTPing = false;
 }
 
 // =========================================================
 // PLACE BLOCK
 // =========================================================
 
-bool RegionFill::placeAnyBlockAtPos(glm::ivec3 blockPos, Actor* player)
+bool RegionFill::placeAnyBlockAtPos(glm::ivec3 blockPos, Actor* player, BlockSource* source)
 {
-    auto sender = ClientInstance::get()->getPacketSender();
+    if (!player || !source) return false;
+
+    auto ci = ClientInstance::get();
+    if (!ci) return false;
+    auto sender = ci->getPacketSender();
     if (!sender) return false;
 
     int side = BlockUtils::getBlockPlaceFace(blockPos);
     bool airPlace = false;
-    if (side == -1) {
+    if (side < 0 || side > 5)
+    {
         if (!mAirPlace.mValue) return false;
         airPlace = true;
         side = 1;
     }
 
-    int slot = mMixedBlocks.mValue ? findMixedSlot() : findAnyPlaceableSlot();
-    if (slot == -1) return false;
+    const int slot = mMixedBlocks.mValue ? findMixedSlot() : findAnyPlaceableSlot();
+    if (slot < 0 || slot > 8) return false;
 
-    auto supplies  = player->getSupplies();
-    auto container = supplies ? supplies->getContainer() : nullptr;
-    if (!supplies || !container) return false;
+    auto supplies = player->getSupplies();
+    if (!supplies) return false;
+    auto container = supplies->getContainer();
+    if (!container) return false;
 
-    int       oldSlot   = supplies->mSelectedSlot;
-    glm::vec3 playerPos = *player->getPos();
-    glm::vec3 standPos  = glm::vec3(blockPos.x + 0.5f, blockPos.y + 2.62f, blockPos.z + 0.5f);
+    ItemStack* placeStack = container->getItem(slot);
+    if (!placeStack || !placeStack->mItem) return false;
 
-    mIsTPing = true;
+    const int       oldSlot   = supplies->mSelectedSlot;
+    const glm::vec3 playerPos = *player->getPos();
+    const glm::vec3 standPos  = glm::vec3(blockPos.x + 0.5f, blockPos.y + 2.62f, blockPos.z + 0.5f);
+
+    TpFlagGuard tp(mIsTPing);
     straightLineTP(playerPos, standPos, true);
 
     if (slot != oldSlot)
-        sender->sendToServer(PacketUtils::createMobEquipmentPacket(slot).get());
+        if (auto eq = PacketUtils::createMobEquipmentPacket(slot))
+            sender->sendToServer(eq.get());
 
     if (mSwing.mValue) player->swing();
 
     {
         auto txn = MinecraftPackets::createPacket<InventoryTransactionPacket>();
+        if (!txn) return false;
+
         auto cit = std::make_unique<ItemUseInventoryTransaction>();
         cit->mActionType           = ItemUseInventoryTransaction::ActionType::Place;
         cit->mSlot                 = slot;
-        cit->mItemInHand           = NetworkItemStackDescriptor(*container->getItem(slot));
+        cit->mItemInHand           = NetworkItemStackDescriptor(*placeStack);
         cit->mBlockPos             = airPlace ? blockPos : blockPos + glm::ivec3(BlockUtils::blockFaceOffsets[side]);
         cit->mFace                 = side;
         cit->mTargetBlockRuntimeId = 0;
         cit->mPlayerPos            = standPos;
-        cit->mClickPos             = BlockUtils::clickPosOffsets[side];
+
+        auto it = BlockUtils::clickPosOffsets.find(side);
+        cit->mClickPos = (it != BlockUtils::clickPosOffsets.end()) ? it->second : glm::vec3(0.5f);
 
         for (int i = 0; i < 3; i++)
             if (cit->mClickPos[i] == 0.5f)
@@ -548,10 +748,10 @@ bool RegionFill::placeAnyBlockAtPos(glm::ivec3 blockPos, Actor* player)
     }
 
     if (slot != oldSlot)
-        sender->sendToServer(PacketUtils::createMobEquipmentPacket(oldSlot).get());
+        if (auto eq = PacketUtils::createMobEquipmentPacket(oldSlot))
+            sender->sendToServer(eq.get());
 
     straightLineTP(standPos, playerPos, false);
-    mIsTPing = false;
     return true;
 }
 
@@ -563,28 +763,54 @@ void RegionFill::onBaseTickEvent(BaseTickEvent& event)
 {
     auto player = event.mActor;
     if (!player) return;
+
+    if (mAbortPending)
+    {
+        const std::string why = mAbortReason.empty() ? std::string("aborted") : mAbortReason;
+        mAbortPending = false;
+        ChatUtils::displayClientMessage("§cRegionFill stopped: §f{}", why);
+        setEnabled(false);
+        return;
+    }
+
     if (mState == State::Idle) return;
 
-    if (NOW - mLastActionTime < static_cast<uint64_t>(mDelay.mValue)) return;
+    auto ci = ClientInstance::get();
+    if (!ci) { requestAbort("client lost"); return; }
 
-    auto source = ClientInstance::get()->getBlockSource();
-    if (!source) return;
+    auto source = ci->getBlockSource();
+    if (!source) { requestAbort("world unloaded"); return; }
+
+    if (mWorldSource && source != mWorldSource)
+    {
+        requestAbort("world/dimension changed");
+        return;
+    }
+
+    if (!ci->getLevelRenderer()) { requestAbort("level not loaded"); return; }
+
+    if (NOW - mLastActionTime < static_cast<uint64_t>(std::max(0.f, mDelay.mValue))) return;
 
     // ---------------- CLEARING ----------------
     if (mState == State::Clearing)
     {
-        while (mClearIndex < mClearQueue.size()) {
-            glm::ivec3 pos   = mClearQueue[mClearIndex];
-            Block*     block = source->getBlock(pos);
+        const glm::vec3 playerPos = *player->getPos();
 
-            bool isAir = (!block || !block->mLegacy || block->mLegacy->isAir());
-            if (isAir) {
+        while (mClearIndex < mClearQueue.size())
+        {
+            if (mNearestFirst.mValue)
+                takeNearest(mClearQueue, mClearIndex, playerPos);
+
+            const glm::ivec3 pos = mClearQueue[mClearIndex];
+
+            if (isAirBlock(source, pos))
+            {
                 mClearIndex++;
                 mBlocksCleared++;
                 continue;
             }
 
-            breakBlockAtPos(pos, player);
+            breakBlockAtPos(pos, player, source);
             mBlocksCleared++;
             mClearIndex++;
             mLastActionTime = NOW;
@@ -593,39 +819,58 @@ void RegionFill::onBaseTickEvent(BaseTickEvent& event)
 
         ChatUtils::displayClientMessage("§aCleared §f{} §ablocks! Now filling...", mBlocksCleared);
 
-        if (findAnyPlaceableSlot() == -1) {
+        if (findAnyPlaceableSlot() == -1)
+        {
             ChatUtils::displayClientMessage("§cNo placeable blocks in hotbar! Add blocks to continue.");
             ChatUtils::displayClientMessage("§7Tip: enable §fUse Held Slot §7or §fDebug§7.");
             setEnabled(false);
             return;
         }
 
-        mState = State::Filling;
+        mState      = State::Filling;
+        mFillIndex  = 0;
+        mPassPlaced = 0;
         return;
     }
 
     // ---------------- FILLING ----------------
     if (mState == State::Filling)
     {
-        if (findAnyPlaceableSlot() == -1) {
-            if (NOW - mLastNoBlocksWarn > 3000) {
+        if (findAnyPlaceableSlot() == -1)
+        {
+            if (NOW - mLastNoBlocksWarn > 3000)
+            {
                 mLastNoBlocksWarn = NOW;
                 ChatUtils::displayClientMessage("§cNo placeable blocks in hotbar! Put blocks and wait...");
             }
             return;
         }
 
-        while (mFillIndex < mFillQueue.size()) {
-            glm::ivec3 pos   = mFillQueue[mFillIndex];
-            Block*     block = source->getBlock(pos);
+        const glm::vec3 playerPos = *player->getPos();
 
-            bool filled = (block && block->mLegacy && !block->mLegacy->isAir());
-            if (filled) { mFillIndex++; continue; }
+        while (mFillIndex < mFillQueue.size())
+        {
+            if (mNearestFirst.mValue)
+                takeNearest(mFillQueue, mFillIndex, playerPos);
 
-            if (!mAirPlace.mValue && BlockUtils::getBlockPlaceFace(pos) == -1) { mFillIndex++; continue; }
+            const glm::ivec3 pos = mFillQueue[mFillIndex];
 
-            if (placeAnyBlockAtPos(pos, player)) {
+            if (!isAirBlock(source, pos))
+            {
+                mFillIndex++;
+                continue;
+            }
+
+            if (!mAirPlace.mValue && BlockUtils::getBlockPlaceFace(pos) < 0)
+            {
+                mFillIndex++;
+                continue;
+            }
+
+            if (placeAnyBlockAtPos(pos, player, source))
+            {
                 mBlocksPlaced++;
+                mPassPlaced++;
                 mFillIndex++;
                 mLastActionTime = NOW;
                 return;
@@ -633,22 +878,38 @@ void RegionFill::onBaseTickEvent(BaseTickEvent& event)
             mFillIndex++;
         }
 
+        // Проход закончился. Если за этот проход ни один блок не встал —
+        // дальше пробовать нечего (кончились блоки / регион не тот), иначе
+        // модуль вечно крутил бы один и тот же список.
         bool allFilled = true;
-        for (auto& pos : mFillQueue) {
-            Block* block = source->getBlock(pos);
-            if (!block || !block->mLegacy || block->mLegacy->isAir()) { allFilled = false; break; }
+        for (const auto& pos : mFillQueue)
+        {
+            if (isAirBlock(source, pos)) { allFilled = false; break; }
         }
 
-        if (allFilled) {
-            uint64_t elapsed = (NOW - mStartTime) / 1000;
+        if (allFilled)
+        {
+            const uint64_t elapsed = mStartTime ? (NOW - mStartTime) / 1000 : 0;
             ChatUtils::displayClientMessage(
                 "§aDone! §f{} §aplaced, §f{} §acleared in §f{}s",
                 mBlocksPlaced, mBlocksCleared, elapsed);
             mState = State::Idle;
             setEnabled(false);
-        } else {
-            mFillIndex = 0;
+            return;
         }
+
+        if (mPassPlaced == 0)
+        {
+            ChatUtils::displayClientMessage(
+                "§cRegionFill: no block could be placed (§f{}§c left) — stopped",
+                mTotalToFill - mBlocksPlaced);
+            mState = State::Idle;
+            setEnabled(false);
+            return;
+        }
+
+        mFillIndex  = 0;
+        mPassPlaced = 0;
     }
 }
 
@@ -658,26 +919,35 @@ void RegionFill::onBaseTickEvent(BaseTickEvent& event)
 
 void RegionFill::onPacketOutEvent(PacketOutEvent& event)
 {
-    if (event.mPacket->getId() == PacketID::MovePlayer) {
-        auto pkt = event.getPacket<MovePlayerPacket>();
-        mRots = {pkt->mRot.x, pkt->mRot.y, pkt->mYHeadRot};
-    }
+    if (!event.mPacket) return;
+    if (event.mPacket->getId() != PacketID::MovePlayer) return;
+
+    auto pkt = event.getPacket<MovePlayerPacket>();
+    if (!pkt) return;
+
+    mRots = { pkt->mRot.x, pkt->mRot.y, pkt->mYHeadRot };
 }
 
 void RegionFill::onPacketInEvent(PacketInEvent& event)
 {
     if (!mSilentAccept.mValue) return;
     if (!mIsTPing) return;
+    if (!event.mPacket) return;
+    if (event.mPacket->getId() != PacketID::MovePlayer) return;
 
-    if (event.mPacket->getId() == PacketID::MovePlayer) {
-        auto player = ClientInstance::get()->getLocalPlayer();
-        if (!player) return;
-        auto pkt = event.getPacket<MovePlayerPacket>();
-        if (pkt->mPlayerID == player->getRuntimeID()) {
-            event.cancel();
-            ClientInstance::get()->getPacketSender()->sendToServer(pkt.get());
-        }
-    }
+    auto ci = ClientInstance::get();
+    if (!ci) return;
+    auto player = ci->getLocalPlayer();
+    if (!player) return;
+    auto sender = ci->getPacketSender();
+    if (!sender) return;
+
+    auto pkt = event.getPacket<MovePlayerPacket>();
+    if (!pkt) return;
+    if (pkt->mPlayerID != player->getRuntimeID()) return;
+
+    event.cancel();
+    sender->sendToServer(pkt);
 }
 
 // =========================================================
@@ -686,27 +956,57 @@ void RegionFill::onPacketInEvent(PacketInEvent& event)
 
 void RegionFill::onRenderEvent(RenderEvent& event)
 {
-    auto player = ClientInstance::get()->getLocalPlayer();
+    auto player = ClientInstance::get() ? ClientInstance::get()->getLocalPlayer() : nullptr;
     if (!player) return;
 
     if (mShowSelection.mValue && hasValidSelection()) renderSelection();
     if (mShowProgress.mValue && mState != State::Idle)  renderProgress();
 
+    // Следующий блок в работе — отдельная рамка: сразу видно, откуда модуль
+    // начинает и куда двигается (жёлтая — ломает, зелёная — ставит).
+    if (mShowSelection.mValue)
+    {
+        const std::vector<glm::ivec3>* queue = nullptr;
+        size_t                        index = 0;
+        ImColor                       color(1.f, 0.85f, 0.2f, 0.9f);
+
+        if (mState == State::Clearing && mClearIndex < mClearQueue.size())
+        {
+            queue = &mClearQueue;
+            index = mClearIndex;
+        }
+        else if (mState == State::Filling && mFillIndex < mFillQueue.size())
+        {
+            queue = &mFillQueue;
+            index = mFillIndex;
+            color = ImColor(0.3f, 1.f, 0.4f, 0.9f);
+        }
+
+        if (queue)
+        {
+            const glm::vec3 pos = glm::vec3((*queue)[index]);
+            AABB box(pos, pos + glm::vec3(1.f), true);
+            RenderUtils::drawOutlinedAABB(box, true, color);
+        }
+    }
+
     {
         std::lock_guard<std::mutex> lk(mMutex);
-        uint64_t now = NOW;
+        const uint64_t now = NOW;
         if (mLastPathTime + 500 < now) { mPacketPositions.clear(); return; }
-
-        float alpha = std::clamp(1.f - float(now - mLastPathTime) / 500.f, 0.f, 1.f);
         if (mPacketPositions.empty()) return;
+
+        const float alpha = std::clamp(1.f - float(now - mLastPathTime) / 500.f, 0.f, 1.f);
 
         auto                drawList = ImGui::GetBackgroundDrawList();
         std::vector<ImVec2> pts;
-        for (auto& pos : mPacketPositions) {
+        for (auto& pos : mPacketPositions)
+        {
             ImVec2 sp;
             if (RenderUtils::worldToScreen(pos, sp)) pts.push_back(sp);
         }
-        for (size_t i = 0; i + 1 < pts.size(); i++) {
+        for (size_t i = 0; i + 1 < pts.size(); i++)
+        {
             ImColor c = ColorUtils::getThemedColor(static_cast<float>(i) * 0.05f);
             c.Value.w *= alpha;
             drawList->AddLine(pts[i], pts[i + 1], c, 2.f);
@@ -739,15 +1039,20 @@ void RegionFill::renderProgress()
     std::string text;
     ImColor     color;
 
-    if (mState == State::Clearing) {
+    if (mState == State::Clearing)
+    {
         progress = mTotalToClear > 0 ? float(mClearIndex) / float(mTotalToClear) : 1.f;
         text  = fmt::format("Clearing: {}/{}", mClearIndex, mTotalToClear);
         color = ImColor(1.f, 0.3f, 0.3f, 0.9f);
-    } else {
+    }
+    else
+    {
         progress = mTotalToFill > 0 ? float(mBlocksPlaced) / float(mTotalToFill) : 1.f;
         text  = fmt::format("Filling: {}/{}", mBlocksPlaced, mTotalToFill);
         color = ImColor(0.2f, 0.8f, 0.2f, 0.9f);
     }
+
+    progress = std::clamp(progress, 0.f, 1.f);
 
     drawList->AddRectFilled({barX, barY}, {barX + barW * progress, barY + barH}, color, 4.f);
     drawList->AddRect({barX, barY}, {barX + barW, barY + barH}, ImColor(1.f, 1.f, 1.f, 0.5f), 4.f);
@@ -756,7 +1061,8 @@ void RegionFill::renderProgress()
     drawList->AddText({barX + (barW - ts.x) / 2.f, barY + (barH - ts.y) / 2.f},
         ImColor(1.f, 1.f, 1.f, 1.f), text.c_str());
 
-    if (mStartTime > 0) {
+    if (mStartTime > 0)
+    {
         uint64_t    elapsed = (NOW - mStartTime) / 1000;
         std::string t       = fmt::format("{}s", elapsed);
         ImVec2      tts     = ImGui::CalcTextSize(t.c_str());
