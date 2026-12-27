@@ -1,20 +1,21 @@
 //
-// Notifications — компактные тёмные карточки в правом углу.
+// Notifications — карточки в углу экрана (по умолчанию — правый нижний).
 //
-// Стиль: мягкий вертикальный градиент подложки, тонкая рамка в цвет события,
-// значок в тонированном квадрате (рисуется примитивами, без шрифтовых глифов)
-// и полоска оставшегося времени в цвете события. Всё — AddRectFilled,
-// AddRect, AddLine и AddText: никакого блюра и теней, кадр не нагружается.
+// Дизайн с нуля, примитивами ImGui (без блюра, теней и картинок):
+//   • вертикальный градиент подложки (тёмный шифер сверху → почти чёрный снизу);
+//   • цветная полоса-акцент у внешнего края карточки (тип события — по цвету);
+//   • значок в тонированном кружке рядом с полосой;
+//   • заголовок жирным кеглем, подпись-серый мелким кеглем;
+//   • тонкая полоса оставшегося времени в цвете события у нижнего края;
+//   • вход: выезд из угла с лёгким подъёмом, выход: фейд + уезд;
+//   • новые карточки — ближе к углу, старые сдвигаются от него.
 //
-// Что убрано по сравнению со старой версией (и почему):
-//   • ImRenderUtils::addBlur на каждой карточке — самая дорогая операция кадра;
-//   • двойной AddShadowRect «glow» на каждой карточке;
-//   • shimmer-полоса, летающая рамка, таймер-кольцо, спарклы, эластичные пружины;
-//   • ~20 настроек цвета/плотности/анимаций;
-//   • повторный strip §-кодов и пересчёт ширин текста КАЖДЫЙ кадр.
+// Угол задаётся настройкой Position (Bottom Right / Top Right / Bottom Left /
+// Top Left), дефолт — Bottom Right. Анимация и геометрия зеркалятся под угол:
+// карточка всегда «выезжает» из своего угла экрана.
 //
-// Карточка строится один раз (текст очищен, ширина посчитана), а в кадре
-// остаются только рисующие вызовы.
+// Текст чистится один раз при создании карточки (§-коды Minecraft, служебные
+// символы), ширина считается на первом кадре и кэшируется: рендер только рисует.
 //
 
 #include "Notifications.hpp"
@@ -29,27 +30,29 @@
 
 namespace
 {
-    // Метрики фиксированы — никаких настроек масштаба и плотности.
-    constexpr float kPadX      = 13.f;
-    constexpr float kPadY      = 10.f;
-    constexpr float kBadge     = 22.f;   // сторона квадрата со значком
-    constexpr float kBadgeGap  = 11.f;   // от значка до текста
-    constexpr float kCardGap   = 8.f;
-    constexpr float kMargin    = 12.f;
-    constexpr float kRounding  = 10.f;
-    constexpr float kAccentW   = 3.f;    // полоска-акцент у левого края
-    constexpr float kInTime    = 0.18f;
-    constexpr float kOutTime   = 0.15f;
-    constexpr float kFontSize  = 15.f;   // заголовок
-    constexpr float kSubSize   = 12.5f;  // подпись
-    constexpr float kMinWidth  = 175.f;
-    constexpr float kMaxWidth  = 420.f;
+    // Метрики фиксированы — без настроек масштаба/плотности.
+    constexpr float kPadX       = 14.f;
+    constexpr float kPadY       = 11.f;
+    constexpr float kChip       = 26.f;    // диаметр кружка со значком
+    constexpr float kChipGap    = 12.f;    // от кружка до текста
+    constexpr float kCardGap    = 9.f;
+    constexpr float kMargin     = 14.f;
+    constexpr float kRounding   = 12.f;
+    constexpr float kAccentW    = 4.f;     // полоса-акцент у внешнего края
+    constexpr float kAccentGap  = 10.f;    // от полосы до кружка
+    constexpr float kInTime     = 0.24f;
+    constexpr float kOutTime    = 0.20f;
+    constexpr float kTitleSize  = 16.f;
+    constexpr float kSubSize    = 12.5f;
+    constexpr float kMinWidth   = 190.f;
+    constexpr float kMaxWidth   = 440.f;
+    constexpr float kLineGap    = 3.f;     // между заголовком и подписью
+    constexpr float kTimeBarH   = 2.5f;    // полоса оставшегося времени
+    constexpr float kTimeBarY   = 5.f;     // отступ полосы от низа карточки
     constexpr int   kMaxVisible = 6;
     constexpr size_t kMaxStored = 16;
-    constexpr float kLineGap    = 3.f;   // между заголовком и подписью
 
-    // Цвет события. Насыщенный, но не кислотный: на тёмной карточке видно
-    // сразу, а в глазах не рябит.
+    // Цвет события. Яркий, но не кислотный: читается на тёмной подложке сразу.
     ImU32 accentColor(Notifications::Icon icon, float alpha)
     {
         const int a = static_cast<int>(std::clamp(alpha, 0.f, 1.f) * 255.f);
@@ -64,56 +67,56 @@ namespace
         }
     }
 
-    // Значок рисуется линиями и точками. Это дешевле текста (не нужно искать
-    // глиф в шрифте) и не зависит от выбранного шрифта клиента.
-    void drawBadgeGlyph(ImDrawList* dl, Notifications::Icon icon, ImVec2 c, ImU32 color)
+    ImU32 withAlphaMul(ImU32 col, float mul)
     {
-        constexpr float th = 2.f;
+        const int a = static_cast<int>((col >> IM_COL32_A_SHIFT & 0xFF) * mul);
+        return (col & ~IM_COL32_A_MASK) |
+               (static_cast<ImU32>(std::clamp(a, 0, 255)) << IM_COL32_A_SHIFT);
+    }
+
+    // Значок линиями/точками внутри кружка: не требует глифов в шрифте.
+    void drawGlyph(ImDrawList* dl, Notifications::Icon icon, ImVec2 c, ImU32 color)
+    {
+        constexpr float th = 2.1f;
         switch (icon)
         {
-            case Notifications::Icon::Success:
-                dl->AddLine({ c.x - 4.4f, c.y + 0.3f }, { c.x - 1.3f, c.y + 3.6f }, color, th);
-                dl->AddLine({ c.x - 1.3f, c.y + 3.6f }, { c.x + 4.6f, c.y - 3.6f }, color, th);
+            case Notifications::Icon::Success: // галочка
+                dl->AddLine({ c.x - 4.8f, c.y + 0.3f }, { c.x - 1.4f, c.y + 3.9f }, color, th);
+                dl->AddLine({ c.x - 1.4f, c.y + 3.9f }, { c.x + 5.0f, c.y - 3.9f }, color, th);
                 break;
 
-            case Notifications::Icon::Error:
-                dl->AddLine({ c.x - 3.8f, c.y - 3.8f }, { c.x + 3.8f, c.y + 3.8f }, color, th);
-                dl->AddLine({ c.x + 3.8f, c.y - 3.8f }, { c.x - 3.8f, c.y + 3.8f }, color, th);
+            case Notifications::Icon::Error: // крест
+                dl->AddLine({ c.x - 4.0f, c.y - 4.0f }, { c.x + 4.0f, c.y + 4.0f }, color, th);
+                dl->AddLine({ c.x + 4.0f, c.y - 4.0f }, { c.x - 4.0f, c.y + 4.0f }, color, th);
                 break;
 
-            case Notifications::Icon::Warning:
-                dl->AddLine({ c.x, c.y - 4.4f }, { c.x, c.y + 1.2f }, color, th);
-                dl->AddCircleFilled({ c.x, c.y + 4.0f }, 1.35f, color, 8);
+            case Notifications::Icon::Warning: // "!"
+                dl->AddLine({ c.x, c.y - 4.8f }, { c.x, c.y + 1.3f }, color, th);
+                dl->AddCircleFilled({ c.x, c.y + 4.3f }, 1.5f, color, 10);
                 break;
 
-            case Notifications::Icon::Disabled:
-                dl->AddLine({ c.x - 4.0f, c.y }, { c.x + 4.0f, c.y }, color, th);
+            case Notifications::Icon::Disabled: // минус
+                dl->AddLine({ c.x - 4.4f, c.y }, { c.x + 4.4f, c.y }, color, th);
                 break;
 
             case Notifications::Icon::Info:
-            default:
-                dl->AddCircleFilled({ c.x, c.y - 4.2f }, 1.35f, color, 8);
-                dl->AddLine({ c.x, c.y - 1.3f }, { c.x, c.y + 4.2f }, color, th);
+            default: // "i"
+                dl->AddCircleFilled({ c.x, c.y - 4.6f }, 1.5f, color, 10);
+                dl->AddLine({ c.x, c.y - 1.4f }, { c.x, c.y + 4.6f }, color, th);
                 break;
         }
     }
 
-    // Настоящий код цвета/стиля Minecraft: 0-9, a-f, k-o, r. После «§» байт
-    // выбрасывается только если это код — иначе одинокий «§» съедал бы букву.
-    bool notificationsIsCodeChar(unsigned char c)
+    // Настоящий код цвета/стиля Minecraft: 0-9, a-f, k-o, r.
+    bool isMcCodeChar(unsigned char c)
     {
         if (c >= '0' && c <= '9') return true;
-
         const unsigned char lower = (c >= 'A' && c <= 'Z') ? static_cast<unsigned char>(c + 32) : c;
         if (lower >= 'a' && lower <= 'f') return true;
-
-        return lower == 'k' || lower == 'l' || lower == 'm' ||
-               lower == 'n' || lower == 'o' || lower == 'r';
+        return lower == 'k' || lower == 'l' || lower == 'm' || lower == 'n' || lower == 'o' || lower == 'r';
     }
 
-    // Убирает §-коды (включая UTF-8 «Â§»), служебные символы и лишние пробелы.
-    // ВАЖНО: строки кэшируются на момент создания карточки, поэтому серверные
-    // префиксы и разноцветные ники не превращаются в «§» в интерфейсе.
+    // Убирает §-коды (включая UTF-8 «Â§»), служебные символы, схлопывает пробелы.
     std::string cleanText(const std::string& src)
     {
         std::string out;
@@ -127,27 +130,23 @@ namespace
             if (c == 0xC2 && i + 1 < src.size() && static_cast<unsigned char>(src[i + 1]) == 0xA7)
             {
                 i += 2;
-                // за кодом цвета может идти сам код (0-9a-fk-or)
-                if (i < src.size() && notificationsIsCodeChar(static_cast<unsigned char>(src[i]))) i += 1;
+                if (i < src.size() && isMcCodeChar(static_cast<unsigned char>(src[i]))) i += 1;
                 continue;
             }
 
-            // Одиночный 0xA7 (кодировка Latin-1) — то же самое, но только если это
-            // не хвостовой байт UTF-8: 'Ч' = D0 A7, и такой байт трогать нельзя.
+            // Одиночный 0xA7 (Latin-1) — не хвостовой байт UTF-8 ('Ч' = D0 A7).
             if (c == 0xA7 && (i == 0 || static_cast<unsigned char>(src[i - 1]) < 0xC0))
             {
                 i += 1;
-                if (i < src.size() && notificationsIsCodeChar(static_cast<unsigned char>(src[i]))) i += 1;
+                if (i < src.size() && isMcCodeChar(static_cast<unsigned char>(src[i]))) i += 1;
                 continue;
             }
 
-            // Управляющие символы, которые часто прилетают с серверов
             if (c < 0x20 && c != '\t') { i += 1; continue; }
 
             out += src[i++];
         }
 
-        // Обрезаем края и схлопываем повторные пробелы
         std::string trimmed;
         trimmed.reserve(out.size());
         bool lastSpace = true;
@@ -160,6 +159,13 @@ namespace
         }
         while (!trimmed.empty() && trimmed.back() == ' ') trimmed.pop_back();
         return trimmed;
+    }
+
+    float easeOutQuint(float t)
+    {
+        t = std::clamp(t, 0.f, 1.f);
+        const float inv = 1.f - t;
+        return 1.f - inv * inv * inv * inv * inv;
     }
 }
 
@@ -189,10 +195,10 @@ void Notifications::push(std::string title, Icon icon, float duration, std::stri
 
     entry.icon     = icon;
     entry.duration = std::clamp(duration, 0.5f, 60.f);
+    entry.seed     = static_cast<float>(++mPushCounter % 8) * 0.35f;
 
-    // Одно и то же уведомление не копится стопкой (перещёлкал модуль туда-сюда
-    // — получил бы десять карточек): старую убираем и показываем заново, уже
-    // с нулевым таймером. Так видно, что событие повторилось.
+    // Одно и то же уведомление не копится стопкой: старую убираем и показываем
+    // заново уже с нулевым таймером (видно, что событие повторилось).
     const auto same = std::find_if(mEntries.begin(), mEntries.end(), [&](const Entry& e)
     {
         return e.title == entry.title && e.subtitle == entry.subtitle && e.icon == entry.icon;
@@ -232,120 +238,123 @@ void Notifications::onRenderEvent(RenderEvent& event)
         return;
     }
 
-    const float titleH = font->CalcTextSizeA(kFontSize, FLT_MAX, 0.f, "Ag").y;
-    const float subH   = font->CalcTextSizeA(kSubSize,  FLT_MAX, 0.f, "Ag").y;
-    const bool  fromBottom = mPosition.mValue == Position::BottomRight;
+    const float titleH = font->CalcTextSizeA(kTitleSize, FLT_MAX, 0.f, "Ag").y;
+    const float subH   = font->CalcTextSizeA(kSubSize,   FLT_MAX, 0.f, "Ag").y;
+
+    // Угол: карточки прижаты к нему, новые — ближе к углу, старые — дальше
+    // (вверх от нижнего угла / вниз от верхнего). По X — к левому/правому краю.
+    const bool fromBottom = mPosition.mValue == Position::BottomRight ||
+                            mPosition.mValue == Position::BottomLeft;
+    const bool fromRight  = mPosition.mValue == Position::BottomRight ||
+                            mPosition.mValue == Position::TopRight;
 
     float cursorY = fromBottom ? (screen.y - kMargin) : kMargin;
     int   drawn   = 0;
 
-    // Новые карточки — ближе к углу; старые уходят вниз (или вверх).
     for (auto it = mEntries.rbegin(); it != mEntries.rend() && drawn < kMaxVisible; ++it, ++drawn)
     {
         Entry& entry = *it;
 
         const bool  hasSub = !entry.subtitle.empty();
         const float textH  = titleH + (hasSub ? (kLineGap + subH) : 0.f);
-        const float cardH  = kPadY * 2.f + (std::max)(textH, kBadge);
+        const float cardH  = kPadY * 2.f + kTimeBarY + kTimeBarH +
+                             (std::max)(textH, kChip);
 
-        // Ширина считается один раз, при первом кадре карточки.
+        // Ширина — один раз, при первом кадре карточки.
         if (entry.width <= 0.f)
         {
-            entry.titleW = font->CalcTextSizeA(kFontSize, FLT_MAX, 0.f, entry.title.c_str()).x;
+            entry.titleW    = font->CalcTextSizeA(kTitleSize, FLT_MAX, 0.f, entry.title.c_str()).x;
             entry.subtitleW = hasSub
                 ? font->CalcTextSizeA(kSubSize, FLT_MAX, 0.f, entry.subtitle.c_str()).x
                 : 0.f;
 
             const float content = (std::max)(entry.titleW, entry.subtitleW);
-            entry.width = std::clamp(kPadX * 2.f + kBadge + kBadgeGap + content,
-                                     kMinWidth, (std::min)(kMaxWidth, screen.x - kMargin * 2.f));
+            const float want    = kPadX * 2.f + kAccentW + kAccentGap + kChip + kChipGap + content;
+            entry.width = std::clamp(want, kMinWidth,
+                                     (std::min)(kMaxWidth, screen.x - kMargin * 2.f));
         }
 
         const float cardY = fromBottom ? (cursorY - cardH) : cursorY;
         cursorY = fromBottom ? (cardY - kCardGap) : (cardY + cardH + kCardGap);
 
-        const float inT  = std::clamp(entry.life / kInTime, 0.f, 1.f);
-        const float outT = entry.life > entry.duration
+        // Анимации: вход — easeOutQuint (выезд из угла + лёгкий подъём/спуск),
+        // выход — easeInQuad (уезд обратно в угол), прозрачность чуть быстрее.
+        const float inT     = std::clamp(entry.life / kInTime, 0.f, 1.f);
+        const float outT    = entry.life > entry.duration
             ? std::clamp((entry.life - entry.duration) / kOutTime, 0.f, 1.f)
             : 0.f;
-
-        // Вход — easeOutQuint (быстро появляется, мягко доезжает), выход —
-        // easeInQuad (сразу срывается, дальше неспешно). Прозрачность чуть
-        // быстрее геометрии, чтобы карточка не «висела» полупрозрачной.
-        const float inv   = 1.f - inT;
-        const float easeIn = 1.f - inv * inv * inv * inv * inv;
+        const float easeIn  = easeOutQuint(inT);
         const float easeOut = outT * outT;
-        const float alpha = std::clamp(std::min(easeIn * 1.7f, 1.f) * (1.f - outT), 0.f, 1.f);
+        const float alpha   = std::clamp(std::min(easeIn * 1.8f, 1.f) * (1.f - outT), 0.f, 1.f);
         if (alpha <= 0.01f) continue;
 
-        const float hidden = entry.width + kMargin + 8.f;
-        const float x = screen.x - kMargin - entry.width + (1.f - easeIn) * hidden + easeOut * hidden;
-        const float y = cardY + (1.f - easeIn) * 6.f;
+        const float hidden = entry.width + kMargin + 10.f;
+        const float slide  = (hidden * (1.f - easeIn + easeOut)) * (fromRight ? 1.f : -1.f);
+        const float baseX  = fromRight ? (screen.x - kMargin - entry.width) : kMargin;
+        const float x      = baseX + slide;
+        const float y      = cardY + (1.f - easeIn) * (fromBottom ? 8.f : -8.f) -
+                             easeOut * (fromBottom ? 6.f : -6.f);
 
         const ImVec2 min(x, y);
         const ImVec2 max(x + entry.width, y + cardH);
+        const ImU32  accent = accentColor(entry.icon, alpha);
 
-        const ImU32 accent = accentColor(entry.icon, alpha);
+        // ── подложка: вертикальный градиент ───────────────────────────────
+        drawList->AddRectFilledMultiColor(
+            min, max,
+            IM_COL32(30, 33, 42, static_cast<int>(242 * alpha)), // верх-лево
+            IM_COL32(24, 26, 34, static_cast<int>(242 * alpha)), // верх-право
+            IM_COL32(13, 14, 19, static_cast<int>(242 * alpha)), // низ-право
+            IM_COL32(16, 17, 23, static_cast<int>(242 * alpha)));// низ-лево
 
-        auto withAlpha = [&](ImU32 col, float mul)
-        {
-            const int a = static_cast<int>((col >> IM_COL32_A_SHIFT & 0xFF) * mul);
-            return (col & ~IM_COL32_A_MASK) | (static_cast<ImU32>(std::clamp(a, 0, 255)) << IM_COL32_A_SHIFT);
-        };
-
-        // ── тень ─────────────────────────────────────────────────────────
-        // Одна заливка со смещением: карточка «стоит» над миром, а не
-        // приклеена к небу. Дороже одной AddRectFilled ничего нет.
-        drawList->AddRectFilled({ min.x + 2.f, min.y + 3.f }, { max.x + 2.f, max.y + 3.f },
-                                IM_COL32(0, 0, 0, static_cast<int>(70 * alpha)), kRounding);
-
-        // ── подложка ─────────────────────────────────────────────────────
-        drawList->AddRectFilled(min, max, IM_COL32(16, 17, 21, static_cast<int>(246 * alpha)), kRounding);
-
-        // Нейтральная рамка: цвет события несут акцент и значок, а не контур —
-        // так карточка не выглядит «обведённой фломастером».
-        drawList->AddRect(min, max, IM_COL32(255, 255, 255, static_cast<int>(20 * alpha)),
+        // Тонкая светлая рамка по контуру.
+        drawList->AddRect(min, max, IM_COL32(255, 255, 255, static_cast<int>(26 * alpha)),
                           kRounding, 0, 1.f);
 
-        // Полоска-акцент у левого края — тип события видно издалека.
-        drawList->AddRectFilled({ min.x + 1.f, min.y + 8.f },
-                                { min.x + 1.f + kAccentW, max.y - 8.f },
-                                withAlpha(accent, 0.90f), kAccentW * 0.5f);
+        // ── полоса-акцент + кружок + текст ───────────────────────────────
+        // Справа (правый угол): [текст][кружок][полоса] — полоса у края экрана.
+        // Слева (левый угол):   [полоса][кружок][текст] — зеркально.
+        // Ширина карточки посчитана ровно под «полоса+кружок+текст», поэтому в
+        // обеих раскладках между текстом и кружком остаётся kChipGap.
+        const float accentX = fromRight ? (max.x - kPadX - kAccentW)
+                                        : (min.x + kPadX);
+        const float chipX   = fromRight ? (accentX - kAccentGap - kChip)
+                                        : (accentX + kAccentW + kAccentGap);
+        const float textX   = fromRight ? (min.x + kPadX)
+                                        : (chipX + kChip + kChipGap);
 
-        // ── значок ───────────────────────────────────────────────────────
-        const float badgeX = min.x + kPadX;
-        const float badgeY = y + (cardH - kBadge) * 0.5f;
-        drawList->AddRectFilled({ badgeX, badgeY }, { badgeX + kBadge, badgeY + kBadge },
-                                withAlpha(accent, 0.17f), 7.f);
-        drawBadgeGlyph(drawList, entry.icon,
-                       { badgeX + kBadge * 0.5f, badgeY + kBadge * 0.5f },
-                       withAlpha(accent, 0.95f));
+        drawList->AddRectFilled({ accentX, min.y + 7.f },
+                                { accentX + kAccentW, max.y - 7.f },
+                                withAlphaMul(accent, 0.92f), kAccentW * 0.5f);
 
-        // ── текст ────────────────────────────────────────────────────────
-        const float textX   = badgeX + kBadge + kBadgeGap;
-        const float textTop = y + (cardH - textH) * 0.5f;
+        const float chipY = y + (cardH - kChip) * 0.5f - kTimeBarY * 0.5f;
+        const ImVec2 chipC(chipX + kChip * 0.5f, chipY + kChip * 0.5f);
 
-        drawList->AddText(font, kFontSize, { textX, textTop },
-                          IM_COL32(243, 245, 249, static_cast<int>(255 * alpha)),
+        drawList->AddCircleFilled(chipC, kChip * 0.5f, withAlphaMul(accent, 0.16f), 24);
+        drawList->AddCircle(chipC, kChip * 0.5f, withAlphaMul(accent, 0.35f), 24, 1.2f);
+        drawGlyph(drawList, entry.icon, chipC, withAlphaMul(accent, 0.97f));
+
+        const float textTop = y + (cardH - textH) * 0.5f - kTimeBarY * 0.5f;
+        // Лёгкий «подъём» заголовка на входе — карточка собирается из угла.
+        const float textY = textTop + entry.seed * (1.f - easeIn) * 0.3f;
+
+        drawList->AddText(font, kTitleSize, { textX, textY },
+                          IM_COL32(244, 246, 250, static_cast<int>(255 * alpha)),
                           entry.title.c_str());
-
         if (hasSub)
-        {
-            drawList->AddText(font, kSubSize, { textX, textTop + titleH + kLineGap },
-                              IM_COL32(150, 156, 170, static_cast<int>(235 * alpha)),
+            drawList->AddText(font, kSubSize, { textX, textY + titleH + kLineGap },
+                              IM_COL32(154, 160, 175, static_cast<int>(235 * alpha)),
                               entry.subtitle.c_str());
-        }
 
-        // ── время жизни ──────────────────────────────────────────────────
-        // Полоска внутри карточки, с отступом от скруглений: раньше она шла
-        // от самого края и на скруглённом низе выглядела как обрубок.
+        // ── полоса оставшегося времени ───────────────────────────────────
         const float remain = std::clamp(1.f - entry.life / (std::max)(entry.duration, 0.001f), 0.f, 1.f);
         if (remain > 0.01f && outT <= 0.f)
         {
-            const float barW = (entry.width - kPadX * 2.f) * remain;
-            drawList->AddRectFilled({ min.x + kPadX, max.y - 5.f },
-                                    { min.x + kPadX + barW, max.y - 3.2f },
-                                    withAlpha(accent, 0.62f), 1.f);
+            const float barX = textX;
+            const float barW = (max.x - kPadX - textX) * remain;
+            drawList->AddRectFilled({ barX, max.y - kTimeBarY - kTimeBarH },
+                                    { barX + barW, max.y - kTimeBarY },
+                                    withAlphaMul(accent, 0.65f), kTimeBarH * 0.5f);
         }
     }
 

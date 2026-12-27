@@ -7,8 +7,27 @@
 #include <Features/Events/PacketOutEvent.hpp>
 #include <Features/Events/PacketInEvent.hpp>
 
+#include <atomic>
+#include <mutex>
+
 class ItemStack;
 
+// RegionFill — заполнение области .spos1/.spos2 блоками из хотбара.
+//
+// Порядок работы: БЛИЖАЙШИЙ блок к игроку первым, дальше — по возрастанию
+// дистанции от точки включения (очереди сортируются при старте). Раньше был
+// фиксированный обход сверху вниз по координатам — модуль начинал с дальнего
+// угла области, который выбрали .spos1/.spos2, а не от игрока.
+//
+// Пауза/возобновление (выкл → вкл): краши были из-за гонок между потоками —
+// onDisable чистил очереди, пока тик/рендер их ещё читали, а onEnable
+// регистрировал слушателей ДО валидации и при ошибке оставался полувключённым.
+// Теперь: валидация до регистрации слушателей, все общие данные под одним
+// recursive_mutex (пакеты внутри ломания/установки могут синхронно дёргать
+// наши же хендлеры), onDisable идемпотентно сбрасывает ВСЁ состояние, каждый
+// доступ к миру/инвентарю проверяет указатели. Повторное включение
+// пересобирает очереди: уже очищенное пропускается как воздух, уже
+// заполненное — как не-воздух, поэтому возобновление идёт с места остановки.
 class RegionFill : public ModuleBase<RegionFill>
 {
 public:
@@ -47,6 +66,8 @@ public:
         };
     }
 
+    // Всё ниже — под mMutex (recursive: пакеты, отправленные из тика,
+    // синхронно проходят через наши PacketOut/In хендлеры).
     State mState = State::Idle;
 
     std::vector<glm::ivec3> mClearQueue;
@@ -54,15 +75,16 @@ public:
 
     std::vector<glm::ivec3> mFillQueue;
     size_t mFillIndex = 0;
+    int    mFillPasses = 0; // полных проходов по очереди заполнения без успеха
 
     uint64_t mLastActionTime = 0;
-    bool     mIsTPing        = false;
+    std::atomic<bool> mIsTPing{false};
     int      mHeldSlot       = -1;   // слот, выбранный при включении
 
     glm::vec3              mRots           = {0, 0, 0};
     std::vector<glm::vec3> mPacketPositions;
     uint64_t               mLastPathTime   = 0;
-    std::mutex             mMutex;
+    mutable std::recursive_mutex mMutex;
 
     int      mBlocksCleared = 0;
     int      mBlocksPlaced  = 0;
@@ -70,6 +92,8 @@ public:
     int      mTotalToFill   = 0;
     uint64_t mStartTime     = 0;
     uint64_t mLastNoBlocksWarn = 0;
+
+    static constexpr int64_t kMaxVolume = 8000000; // защита от случайного .spos на весь мир
 
     void onEnable()  override;
     void onDisable() override;
@@ -81,7 +105,8 @@ public:
     std::shared_ptr<class MovePlayerPacket> createPacketForPos(glm::vec3 pos);
     void straightLineTP(glm::vec3 from, glm::vec3 to, bool saveForRender);
 
-    void breakBlockAtPos(glm::ivec3 pos, Actor* player);
+    // false — нечего/нечем ломать (нет мира, слота, предмета): пакеты не ушли.
+    bool breakBlockAtPos(glm::ivec3 pos, Actor* player);
     bool placeAnyBlockAtPos(glm::ivec3 pos, Actor* player);
     bool isPlaceableBlock(ItemStack* stack);
     int  findAnyPlaceableSlot();
@@ -91,12 +116,17 @@ public:
     bool        hasValidSelection();
     glm::ivec3  getSelectionMin();
     glm::ivec3  getSelectionMax();
+    // Очереди от БЛИЖАЙШЕГО к игроку блока (точка на момент включения).
     void        buildQueues();
+    bool        isAirAt(glm::ivec3 pos);
+    // Сброс всего состояния (вызывается из onDisable под мьютексом).
+    void        resetState();
 
     void renderSelection();
     void renderProgress();
 
     std::string getSettingDisplay() override {
+        std::lock_guard<std::recursive_mutex> lk(mMutex);
         switch (mState) {
             case State::Idle:     return "Idle";
             case State::Clearing: return fmt::format("Clear {}/{}", mClearIndex, mTotalToClear);
