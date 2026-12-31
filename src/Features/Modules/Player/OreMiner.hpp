@@ -125,6 +125,21 @@ public:
     std::string mPendingVeinBlockName;
 
     glm::vec3 mRots = {0,0,0};
+
+    // Пока сервер не подтвердил поломку, мы НЕ уходим с места удара: иначе
+    // Destroy-транзакция приходит от игрока, который уже в 30 блоках от блока,
+    // и сервер её выбрасывает (блок откатывается).
+    glm::vec3 mReturnPos = {0,0,0};
+    bool mHasReturnPos = false;
+    glm::ivec3 mAimPos = {INT_MAX,INT_MAX,INT_MAX};
+    bool mHasAim = false;
+    // Позиция, в которой нас должен видеть сервер, пока мы «стоим» у блока.
+    // Клиент физически остаётся на месте, поэтому PlayerAuthInput тоже надо
+    // подменить — иначе сервер следующим тиком вернёт нас обратно и удар
+    // придёт из пустоты.
+    glm::vec3 mFakePos = {0,0,0};
+    uint64_t mSpoofUntil = 0;
+
     std::vector<glm::vec3> mPacketPositions;
     uint64_t mLastPathTime = 0;
     std::mutex mMutex;

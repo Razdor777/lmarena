@@ -986,7 +986,9 @@ void RegionFill::onRenderEvent(RenderEvent& event)
         {
             const glm::vec3 pos = glm::vec3((*queue)[index]);
             AABB box(pos, pos + glm::vec3(1.f), true);
-            RenderUtils::drawOutlinedAABB(box, true, color);
+            // Ровно тот блок, который модуль трогает следующим: настоящая
+            // коробка по 12 рёбрам, а не ломаная «по hull».
+            RenderUtils::drawBox3D(box, color, true, 1.8f);
         }
     }
 
@@ -1019,7 +1021,7 @@ void RegionFill::renderSelection()
     glm::vec3 mn = glm::vec3(getSelectionMin());
     glm::vec3 mx = glm::vec3(getSelectionMax()) + glm::vec3(1.0f);
     AABB box(mn, mx, true);
-    RenderUtils::drawOutlinedAABB(box, true, ImColor(0.0f, 0.7f, 1.0f, 0.8f));
+    RenderUtils::drawBox3D(box, ImColor(0.0f, 0.7f, 1.0f, 0.8f), false, 1.4f);
 }
 
 void RegionFill::renderProgress()

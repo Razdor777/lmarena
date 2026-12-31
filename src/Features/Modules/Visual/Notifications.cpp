@@ -31,26 +31,29 @@
 #include <Utils/FontHelper.hpp>
 
 #include <algorithm>
+#include <cstdio>
 #include <string>
 
 namespace
 {
     // ── метрики (фиксированные, без настроек) ───────────────────────────────
-    constexpr float kPadX      = 14.f;
-    constexpr float kPadY      = 10.f;
-    constexpr float kIcon      = 20.f;   // диаметр круга со знаком
-    constexpr float kIconGap   = 11.f;   // от круга до текста
-    constexpr float kCardGap   = 7.f;
+    constexpr float kPadX      = 12.f;
+    constexpr float kPadY      = 9.f;
+    constexpr float kNumW      = 26.f;  // колонка с номером строки
+    constexpr float kNumGap    = 10.f;  // от разделителя до знака
+    constexpr float kIcon      = 11.f;  // знак события (квадратик/ромб)
+    constexpr float kIconGap   = 9.f;   // от знака до текста
+    constexpr float kCardGap   = 6.f;
     constexpr float kMargin    = 14.f;
-    constexpr float kRadius    = 8.f;
-    constexpr float kAccentW   = 3.f;    // полоска-акцент у левого края
-    constexpr float kInTime    = 0.20f;
-    constexpr float kOutTime   = 0.16f;
-    constexpr float kFontTitle = 15.f;
-    constexpr float kFontSub   = 12.5f;
-    constexpr float kLineGap   = 2.f;    // между заголовком и подписью
-    constexpr float kMinWidth  = 190.f;
-    constexpr float kMaxWidth  = 420.f;
+    constexpr float kRadius    = 3.f;   // почти прямые углы: это «журнал», не пилюля
+    constexpr float kInTime    = 0.18f;
+    constexpr float kOutTime   = 0.14f;
+    constexpr float kFontTitle = 14.5f;
+    constexpr float kFontSub   = 12.f;
+    constexpr float kFontNum   = 11.f;
+    constexpr float kLineGap   = 2.f;   // между заголовком и подписью
+    constexpr float kMinWidth  = 200.f;
+    constexpr float kMaxWidth  = 430.f;
     constexpr size_t kMaxStored = 16;
 
     // ── цвета событий ───────────────────────────────────────────────────────
@@ -59,44 +62,47 @@ namespace
         const int a = static_cast<int>(std::clamp(alpha, 0.f, 1.f) * 255.f);
         switch (icon)
         {
-            case Notifications::Icon::Success:  return IM_COL32(112, 231, 168, a); // мята
-            case Notifications::Icon::Disabled: return IM_COL32(150, 156, 170, a); // пепел
-            case Notifications::Icon::Warning:  return IM_COL32(247, 196, 108, a); // янтарь
-            case Notifications::Icon::Error:    return IM_COL32(247, 118, 118, a); // коралл
+            // Никакого зелёного/красного: события различаются оттенком
+            // одной спокойной палитры, а не «светофором».
+            case Notifications::Icon::Success:  return IM_COL32(150, 138, 255, a); // фиалка
+            case Notifications::Icon::Disabled: return IM_COL32(118, 124, 140, a); // графит
+            case Notifications::Icon::Warning:  return IM_COL32(224, 194, 138, a); // песок
+            case Notifications::Icon::Error:    return IM_COL32(214, 138, 184, a); // пыльная роза
             case Notifications::Icon::Info:
-            default:                            return IM_COL32(126, 176, 255, a); // лазурь
+            default:                            return IM_COL32(127, 180, 217, a); // сталь
         }
     }
 
-    // Знак события — примитивами. Дешевле текста и не зависит от шрифта клиента.
-    void drawGlyph(ImDrawList* dl, Notifications::Icon icon, ImVec2 c, ImU32 color)
+    // Знак события — чистая геометрия: залитый квадрат, контур квадрата, ромб,
+    // две черты, точка. Ни галочек, ни крестиков: это не «галочка/ошибка» из
+    // любого генератора иконок, а метки технического журнала.
+    void drawMark(ImDrawList* dl, Notifications::Icon icon, ImVec2 c, ImU32 color)
     {
-        constexpr float th = 1.9f;
+        constexpr float h = 5.2f;   // половина стороны
+        constexpr float th = 1.5f;
         switch (icon)
         {
-            case Notifications::Icon::Success:
-                dl->AddLine({ c.x - 4.2f, c.y + 0.1f }, { c.x - 1.2f, c.y + 3.3f }, color, th);
-                dl->AddLine({ c.x - 1.2f, c.y + 3.3f }, { c.x + 4.4f, c.y - 3.4f }, color, th);
+            case Notifications::Icon::Success:   // залитый квадрат
+                dl->AddRectFilled({ c.x - h, c.y - h }, { c.x + h, c.y + h }, color);
                 break;
 
-            case Notifications::Icon::Error:
-                dl->AddLine({ c.x - 3.6f, c.y - 3.6f }, { c.x + 3.6f, c.y + 3.6f }, color, th);
-                dl->AddLine({ c.x + 3.6f, c.y - 3.6f }, { c.x - 3.6f, c.y + 3.6f }, color, th);
+            case Notifications::Icon::Disabled:  // пустой квадрат
+                dl->AddRect({ c.x - h, c.y - h }, { c.x + h, c.y + h }, color, 0.f, 0, th);
                 break;
 
-            case Notifications::Icon::Warning:
-                dl->AddLine({ c.x, c.y - 4.3f }, { c.x, c.y + 1.1f }, color, th);
-                dl->AddCircleFilled({ c.x, c.y + 3.9f }, 1.3f, color, 8);
+            case Notifications::Icon::Warning:   // ромб
+                dl->AddQuad({ c.x, c.y - h - 0.6f }, { c.x + h + 0.6f, c.y },
+                            { c.x, c.y + h + 0.6f }, { c.x - h - 0.6f, c.y }, color, th);
                 break;
 
-            case Notifications::Icon::Disabled:
-                dl->AddLine({ c.x - 3.8f, c.y }, { c.x + 3.8f, c.y }, color, th);
+            case Notifications::Icon::Error:     // две расходящиеся черты
+                dl->AddLine({ c.x - h, c.y - 2.6f }, { c.x + h, c.y - 2.6f }, color, th);
+                dl->AddLine({ c.x - h, c.y + 2.6f }, { c.x + h, c.y + 2.6f }, color, th);
                 break;
 
             case Notifications::Icon::Info:
-            default:
-                dl->AddCircleFilled({ c.x, c.y - 4.0f }, 1.3f, color, 8);
-                dl->AddLine({ c.x, c.y - 1.2f }, { c.x, c.y + 4.1f }, color, th);
+            default:                             // одна точка
+                dl->AddCircleFilled({ c.x, c.y }, 2.6f, color, 12);
                 break;
         }
     }
@@ -199,6 +205,15 @@ void Notifications::push(std::string title, Icon icon, float duration, std::stri
     entry.icon     = icon;
     entry.duration = std::clamp(duration, 0.5f, 60.f);
 
+    // Номер строки журнала: общий счётчик событий за сессию.
+    static int sSeq = 0;
+    entry.seq = ++sSeq;
+    {
+        char num[8]{};
+        std::snprintf(num, sizeof(num), "%02d", entry.seq % 100);
+        entry.num = num;
+    }
+
     // Одно и то же уведомление не копится стопкой: старое убираем и показываем
     // заново с нулевым таймером — так видно, что событие повторилось.
     const auto same = std::find_if(mEntries.begin(), mEntries.end(), [&](const Entry& e)
@@ -267,7 +282,7 @@ void Notifications::onRenderEvent(RenderEvent& event)
                 : 0.f;
 
             const float content = (std::max)(entry.titleW, entry.subtitleW);
-            entry.width = std::clamp(kPadX * 2.f + kIcon + kIconGap + content,
+            entry.width = std::clamp(kPadX * 2.f + kNumW + kNumGap + kIcon + kIconGap + content,
                                      kMinWidth, (std::min)(kMaxWidth, screen.x - kMargin * 2.f));
         }
 
@@ -290,48 +305,56 @@ void Notifications::onRenderEvent(RenderEvent& event)
                           + out * (entry.width + kMargin + 10.f);
 
         const float x = screen.x - kMargin - entry.width + slide;
-        const float y = cardY + (1.f - in) * 4.f;
+        const float y = cardY + (1.f - in) * 3.f;
 
         const ImVec2 min(x, y);
         const ImVec2 max(x + entry.width, y + cardH);
 
         const ImU32 accent = accentColor(entry.icon, alpha);
 
-        // ── тень (одна заливка со смещением) ─────────────────────────────
-        drawList->AddRectFilled({ min.x + 2.f, min.y + 3.f }, { max.x + 2.f, max.y + 3.f },
-                                IM_COL32(0, 0, 0, static_cast<int>(78 * alpha)), kRadius);
+        // ── тень: узкая, почти без размытия ───────────────────────────────
+        drawList->AddRectFilled({ min.x + 1.5f, min.y + 2.f },
+                                { max.x + 1.5f, max.y + 2.f },
+                                IM_COL32(0, 0, 0, static_cast<int>(90 * alpha)), kRadius);
 
-        // ── подложка ─────────────────────────────────────────────────────
-        drawList->AddRectFilled(min, max, IM_COL32(15, 16, 20, static_cast<int>(238 * alpha)), kRadius);
+        // ── подложка: почти чёрная строка журнала ─────────────────────────
+        drawList->AddRectFilled(min, max, IM_COL32(11, 12, 15, static_cast<int>(242 * alpha)),
+                                kRadius);
 
-        // Очень слабый цветной «подмес» от акцента к правому краю: карточка не
-        // выглядит просто серым прямоугольником, но и не светится.
-        drawList->AddRectFilled(min, { min.x + entry.width * 0.55f, max.y },
-                                withAlpha(accent, 0.045f), kRadius);
+        // Слева — колонка с номером, чуть светлее фона: отдельный «слот».
+        drawList->AddRectFilled(min, { min.x + kPadX + kNumW, max.y },
+                                IM_COL32(255, 255, 255, static_cast<int>(9 * alpha)), kRadius);
 
-        // ── рамка: сверху чуть светлее (мягкий блик) ──────────────────────
-        drawList->AddRect(min, max, IM_COL32(255, 255, 255, static_cast<int>(22 * alpha)),
-                          kRadius, 0, 1.f);
-        drawList->AddLine({ min.x + kRadius, min.y + 0.5f },
-                          { max.x - kRadius, min.y + 0.5f },
-                          IM_COL32(255, 255, 255, static_cast<int>(16 * alpha)), 1.f);
+        // ── рамка: одна волосяная линия, цвет события только в ней ────────
+        drawList->AddRect(min, max, withAlpha(accent, 0.35f), kRadius, 0, 1.f);
 
-        // ── полоска-акцент ────────────────────────────────────────────────
-        drawList->AddRectFilled({ min.x + 1.f, min.y + 9.f },
-                                { min.x + 1.f + kAccentW, max.y - 9.f },
-                                withAlpha(accent, 0.95f), kAccentW * 0.5f);
+        // ── разделитель колонки номера ────────────────────────────────────
+        const float sepX = min.x + kPadX + kNumW + kNumGap * 0.5f;
+        drawList->AddLine({ sepX, min.y + 5.f }, { sepX, max.y - 5.f },
+                          IM_COL32(255, 255, 255, static_cast<int>(26 * alpha)), 1.f);
 
-        // ── круг со знаком ────────────────────────────────────────────────
-        const float iconCx = min.x + kPadX + kAccentW + kIcon * 0.5f;
-        const float iconCy = y + (cardH - 4.f) * 0.5f;
-        drawList->AddCircleFilled({ iconCx, iconCy }, kIcon * 0.5f,
-                                  withAlpha(accent, 0.16f), 20);
-        drawList->AddCircle({ iconCx, iconCy }, kIcon * 0.5f,
-                            withAlpha(accent, 0.45f), 20, 1.f);
-        drawGlyph(drawList, entry.icon, { iconCx, iconCy }, withAlpha(accent, 0.95f));
+        // ── угол на правом верхнем краю: технический «срез» ───────────────
+        drawList->AddLine({ max.x - 9.f, min.y + 0.5f }, { max.x - 0.5f, min.y + 0.5f },
+                          withAlpha(accent, 0.85f), 1.f);
+        drawList->AddLine({ max.x - 0.5f, min.y + 0.5f }, { max.x - 0.5f, min.y + 9.f },
+                          withAlpha(accent, 0.85f), 1.f);
+
+        // ── номер строки ──────────────────────────────────────────────────
+        const char* numText = entry.num.c_str();
+        const float numW = font->CalcTextSizeA(kFontNum, FLT_MAX, 0.f, numText).x;
+        const float numH = font->CalcTextSizeA(kFontNum, FLT_MAX, 0.f, "0").y;
+        drawList->AddText(font, kFontNum,
+                          { min.x + kPadX + kNumW * 0.5f - numW * 0.5f,
+                            y + (cardH - 4.f) * 0.5f - numH * 0.5f },
+                          IM_COL32(120, 126, 142, static_cast<int>(230 * alpha)), numText);
+
+        // ── знак события ──────────────────────────────────────────────────
+        const float markCx = sepX + kNumGap * 0.5f + kIcon * 0.5f + 1.f;
+        const float markCy = y + (cardH - 4.f) * 0.5f;
+        drawMark(drawList, entry.icon, { markCx, markCy }, withAlpha(accent, 0.95f));
 
         // ── текст ─────────────────────────────────────────────────────────
-        const float textX   = min.x + kPadX + kAccentW + kIcon + kIconGap;
+        const float textX   = markCx + kIcon * 0.5f + kIconGap;
         const float textTop = y + kPadY + ((contentH - textH) * 0.5f);
 
         drawList->AddText(font, kFontTitle, { textX, textTop },
@@ -345,17 +368,17 @@ void Notifications::onRenderEvent(RenderEvent& event)
                               entry.subtitle.c_str());
         }
 
-        // ── линия оставшегося времени ─────────────────────────────────────
+        // ── линия оставшегося времени: одна волосяная черта по низу ───────
         const float life01 = std::clamp(1.f - entry.life / (std::max)(entry.duration, 0.001f), 0.f, 1.f);
         if (life01 > 0.005f && outT <= 0.f)
         {
-            const float lineY = max.y - 3.f;
-            const float fromX = min.x + kRadius;
-            const float toX   = max.x - kRadius;
+            const float lineY = max.y - 0.5f;
+            const float fromX = min.x + kRadius + 1.f;
+            const float toX   = max.x - kRadius - 1.f;
             drawList->AddLine({ fromX, lineY }, { toX, lineY },
-                              IM_COL32(255, 255, 255, static_cast<int>(14 * alpha)), 2.f);
+                              IM_COL32(255, 255, 255, static_cast<int>(18 * alpha)), 1.f);
             drawList->AddLine({ fromX, lineY }, { fromX + (toX - fromX) * life01, lineY },
-                              withAlpha(accent, 0.7f), 2.f);
+                              withAlpha(accent, 0.55f), 1.f);
         }
     }
 

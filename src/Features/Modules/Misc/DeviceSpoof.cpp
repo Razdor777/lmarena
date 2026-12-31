@@ -5,6 +5,7 @@
 #include "DeviceSpoof.hpp"
 
 #include <Features/FeatureManager.hpp>
+#include <Features/Events/BaseTickEvent.hpp>
 #include <Features/Events/ConnectionRequestEvent.hpp>
 #include <Features/Events/PacketOutEvent.hpp>
 #include <SDK/Minecraft/Network/ConnectionRequest.hpp>
@@ -12,6 +13,8 @@
 #include <SDK/SigManager.hpp>
 #include <Utils/Buffer.hpp>
 #include "EditionFaker.hpp"
+
+#include <Utils/GameUtils/ChatUtils.hpp>
 
 #include <spdlog/spdlog.h>
 
@@ -33,8 +36,16 @@ bool DeviceSpoof::inject() {
 
     MemUtils::ReadBytes((void *) deviceModelAddr, originalData, sizeof(originalData));
 
-    MemUtils::NopBytes(deviceModelAddr, 7);
     patchPtr = AllocateBuffer((void *) deviceModelAddr);
+    if (!patchPtr)
+    {
+        // Без буфера патч поставить некуда: возвращаем байты как были.
+        spdlog::error("[DeviceSpoof] AllocateBuffer failed, cannot inject");
+        MemUtils::writeBytes(deviceModelAddr, originalData, sizeof(originalData));
+        return false;
+    }
+
+    MemUtils::NopBytes(deviceModelAddr, 7);
     MemUtils::writeBytes((uintptr_t) patchPtr, patch, sizeof(patch));
 
     auto toOriginalAddrRip4 = MemUtils::GetRelativeAddress((uintptr_t) patchPtr + sizeof(patch) + 1,
@@ -58,10 +69,14 @@ void DeviceSpoof::eject()
 
     mInjected = false;
     MemUtils::writeBytes(deviceModelAddr, originalData, sizeof(originalData));
-    FreeBuffer(patchPtr);
+    if (patchPtr) FreeBuffer(patchPtr);
+    patchPtr = nullptr;
 }
 
 void DeviceSpoof::spoofMboard() {
+    // Патча нет — писать некуда (после eject или если инъекция не встала).
+    if (!patchPtr || !mInjected) return;
+
     auto editionFaker = gFeatureManager->mModuleManager->getModule<EditionFaker>();
 
     if(!editionFaker || !editionFaker->mEnabled){
@@ -75,21 +90,78 @@ void DeviceSpoof::spoofMboard() {
     MemUtils::writeBytes((uintptr_t) patchPtr + 2, (void *) &newDeviceModel, sizeof(uintptr_t));
 }
 
+// Одна попытка поставить патч. Повторяется из onBaseTickEvent, пока не встанет:
+// раньше единственная попытка приходилась на момент включения модуля, и если
+// она не удавалась (подпись ещё не была готова / config включил модуль раньше,
+// чем игра поднялась), DeviceSpoof «молчал» до ручного переключения.
+bool DeviceSpoof::tryInject()
+{
+    if (mInjected)
+    {
+        spoofMboard();
+        return true;
+    }
+
+    if (deviceModelAddr == 0)
+        deviceModelAddr = SigManager::ConnectionRequest_create_DeviceModel;
+
+    if (deviceModelAddr == 0)
+    {
+        if (!mWarned)
+        {
+            mWarned = true;
+            spdlog::error("[DeviceSpoof] signature ConnectionRequest::create_DeviceModel not found");
+            ChatUtils::displayClientMessage(
+                "§7[DeviceSpoof] §eподпись create_DeviceModel не найдена — спуф не активен");
+        }
+        return false;
+    }
+
+    if (!inject())
+        return false;
+
+    // Патч только что встал — сразу заполняем модель, чтобы даже первый
+    // ConnectionRequest ушёл уже подменённым.
+    spoofMboard();
+    mWarned = false;
+    spdlog::info("[DeviceSpoof] injected at {}", MemUtils::getMbMemoryString(deviceModelAddr));
+    return true;
+}
+
+void DeviceSpoof::onBaseTickEvent(BaseTickEvent& event)
+{
+    // Догоняем инъекцию, если с первого раза не вышло. Один раз в 500 мс —
+    // чтобы не дёргать запись памяти каждый тик.
+    if (mInjected)
+    {
+        gFeatureManager->mDispatcher->deafen<BaseTickEvent, &DeviceSpoof::onBaseTickEvent>(this);
+        return;
+    }
+
+    const uint64_t now = NOW;
+    if (now - mLastTry < 500) return;
+    mLastTry = now;
+
+    if (tryInject())
+        gFeatureManager->mDispatcher->deafen<BaseTickEvent, &DeviceSpoof::onBaseTickEvent>(this);
+}
+
 void DeviceSpoof::onEnable()
 {
-    if (!inject()) return;
-
-    // inject() allocated patchPtr, so the model pointer can be filled in now.
-    // This guarantees the very first connection request after injection is
-    // already spoofed, instead of only the ones that follow a manual toggle.
-    spoofMboard();
-
+    // Слушатели — ДО инъекции. Даже если патч не встал сразу, запросы на
+    // подключение уже под контролем, и повтор из onBaseTickEvent всё доделает.
     gFeatureManager->mDispatcher->listen<ConnectionRequestEvent, &DeviceSpoof::onConnectionRequestEvent>(this);
+    gFeatureManager->mDispatcher->listen<BaseTickEvent, &DeviceSpoof::onBaseTickEvent,
+                                         nes::event_priority::VERY_LAST>(this);
+
+    mLastTry = 0;
+    tryInject();
 }
 
 void DeviceSpoof::onDisable()
 {
     gFeatureManager->mDispatcher->deafen<ConnectionRequestEvent, &DeviceSpoof::onConnectionRequestEvent>(this);
+    gFeatureManager->mDispatcher->deafen<BaseTickEvent, &DeviceSpoof::onBaseTickEvent>(this);
     eject();
 }
 

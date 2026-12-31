@@ -30,12 +30,18 @@ public:
     static inline std::string DeviceModel;
     static inline bool mInjected = false;
 
+    static inline bool mWarned = false;   // про «подпись не найдена» — один раз
+    static inline uint64_t mLastTry = 0;  // троттлинг повторов инъекции
+
     bool inject();
     void eject();
     void spoofMboard();
+    // Идемпотентная инъекция: если патч уже стоит — только обновляет модель.
+    bool tryInject();
 
     void onInit() override;
     void onEnable() override;
     void onDisable() override;
+    void onBaseTickEvent(class BaseTickEvent& event);
     void onConnectionRequestEvent(class ConnectionRequestEvent& event);
 };

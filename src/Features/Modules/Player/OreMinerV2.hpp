@@ -399,6 +399,10 @@ public:
   static constexpr int kBotGmTries = 4;
   static constexpr uint64_t kBotLootMs = 500;      // дать дропу подобраться
   static constexpr int kBotCellTries = 4;          // попыток сломать клетку
+  // Пауза после удара по клетке кармана: клиент показывает поломку сразу, а
+  // сервер может откатить её с задержкой. Ждём и проверяем ещё раз.
+  static constexpr uint64_t kBotCellSettleMs = 450;
+  static constexpr uint64_t kBotGmSettleMs = 500;  // «сервер увидел новый режим»
 
   BotPhase mBotPhase = BotPhase::None;
   BlockPos mBotTarget{};
@@ -487,9 +491,31 @@ public:
     bool decides = false;   // первый блок кластера: от дропа зависит вся жила
     bool verify = false;    // проверять дроп после удара
     int seenId = 0;
+    uint32_t runtimeId = 0; // настоящий runtime id блока (для Destroy-транзакции)
+    int settleLeft = 0;     // тики «постоять и посмотреть» до старта ломания
+    bool started = false;   // StartDestroyBlock уже ушёл
     InvSnapshot before;
   };
   BreakJob mBreak;
+
+  // Проверка «сервер реально снял блок»: клиент предсказывает поломку сразу,
+  // поэтому смотреть на блок надо не сразу, а после паузы — если сервер
+  // отказал, он вернёт руду обратно. Пока проверка идёт, следующий блок не
+  // начинаем: иначе один и тот же откат повторяется на каждой руде.
+  struct BreakVerify {
+    bool active = false;
+    BlockPos pos{};
+    uint64_t until = 0;
+    int tries = 0;
+  };
+  BreakVerify mVerify;
+  int mBotBreakTries = 0; // сколько раз пробовали сломать текущую руду
+  // Пока бьём блок вдалеке, сервер должен видеть нас рядом с ним: подменяем
+  // и поворот, и позицию в PlayerAuthInput (клиент физически стоит на месте).
+  glm::vec3 mSpoofPos = {0.f, 0.f, 0.f};
+  uint64_t mSpoofUntil = 0;
+  void aimAt(const BlockPos &pos, Actor *player);
+  void spoofSlotSafe(int slot);
 
   int  breakTicksFor(const BlockPos &pos, Actor *player);
   bool startBreak(const BlockPos &pos, Actor *player, bool decides,

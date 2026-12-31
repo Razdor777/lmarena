@@ -16,6 +16,7 @@
 #include <SDK/Minecraft/Network/Packets/MobEquipmentPacket.hpp>
 #include <SDK/Minecraft/Network/Packets/MovePlayerPacket.hpp>
 #include <SDK/Minecraft/Network/Packets/PlayerActionPacket.hpp>
+#include <SDK/Minecraft/Network/Packets/PlayerAuthInputPacket.hpp>
 #include <SDK/Minecraft/World/BlockLegacy.hpp>
 #include <SDK/Minecraft/World/BlockSource.hpp>
 #include <SDK/Minecraft/World/Chunk/LevelChunk.hpp>
@@ -2170,38 +2171,98 @@ bool OreMinerV2::startBreak(const BlockPos &pos, Actor *player, bool decides,
     mBreak.slot = mBreak.oldSlot;
   if (!container->getItem(mBreak.slot)) return false;
 
+  // Настоящий runtime id блока: сервер сверяет его в Destroy-транзакции.
+  // Раньше уходил 0 — с ним транзакция либо не проходила, либо считалась
+  // «непонятно что ломают», и блок на сервере оставался.
+  TRY_CALL([&]() { mBreak.runtimeId = block->getRuntimeId(); });
+
   if (verify) mBreak.before = getInventorySnapshot();
 
+  // Слот меняем И у себя, И на сервере. Иначе игра собирает транзакцию с
+  // предметом из старого слота, а сервер держит в руке новый — и выбрасывает
+  // транзакцию целиком.
+  if (mBreak.slot != mBreak.oldSlot) spoofSlotSafe(mBreak.slot);
+
   // Смотрим на блок: удар «в пустоту» сервер тоже видит.
-  // (без списков через запятую: TRY_CALL — макрос, запятые в фигурных скобках
-  // он считает разделителями аргументов)
+  aimAt(pos, player);
+
+  // Далеко от блока (телепорт-майнер): подменяем ещё и позицию, иначе сервер
+  // вернёт нас на место следующим же auth-input.
   TRY_CALL([&]() {
-    const glm::vec2 rot = MathUtils::getRots(
-        *player->getPos(), AABB(glm::vec3(pos), glm::vec3(1.f, 1.f, 1.f)));
-    mRots.x = rot.x;
-    mRots.y = rot.y;
-    mRots.z = rot.y;
+    const glm::vec3 center = glm::vec3(pos) + glm::vec3(0.5f);
+    if (glm::distance(*player->getPos(), center) > 6.f) {
+      mSpoofPos = glm::vec3(pos.x + 0.5f, pos.y + 2.62f, pos.z + 0.5f);
+      mSpoofUntil = NOW + 6000;
+    } else {
+      mSpoofUntil = 0;
+    }
   });
-
-  if (mBreak.slot != mBreak.oldSlot)
-    if (auto eq = PacketUtils::createMobEquipmentPacket(mBreak.slot))
-      sender->sendToServer(eq.get());
-
-  if (mSwing.mValue) player->swing();
-
-  // Старт ломания штатным путём игры: она сама пошлёт StartDestroyBlock и
-  // начнёт считать прогресс по этому блоку.
-  TRY_CALL([&]() { BlockUtils::startDestroyBlock(glm::vec3(pos), mBreak.face); });
 
   mBreak.total = mBreak.ticksLeft = breakTicksFor(pos, player);
   mBreak.swingAt = 5;
+  // Два тика «просто стоим и смотрим»: телепорт и удар в одном тике сервер
+  // видит как «прилетел из ниоткуда и мгновенно сломал».
+  mBreak.settleLeft = 2;
+  mBreak.started = false;
   mBreak.active = true;
+  mVerify = BreakVerify{};
   mLastBusyAt = NOW;
   return true;
 }
 
+// Слот: и локально, и серверу. Пустую руку так не подменить (из nullptr
+// NetworkItemStackDescriptor не собрать), поэтому проверяем предмет.
+void OreMinerV2::spoofSlotSafe(int slot) {
+  if (slot < 0 || slot > 8) return;
+  auto ci = ClientInstance::get();
+  auto player = ci ? ci->getLocalPlayer() : nullptr;
+  auto supplies = player ? player->getSupplies() : nullptr;
+  auto container = supplies ? supplies->getContainer() : nullptr;
+  if (!container) return;
+  if (!container->getItem(slot)) return;
+  PacketUtils::spoofSlot(slot);
+  supplies->mSelectedSlot = slot;
+}
+
+// Навестись на блок (позиция глаз -> центр блока). Живёт отдельно, потому что
+// нужно каждый тик: сервер валидирует удар по своему последнему auth-input.
+void OreMinerV2::aimAt(const BlockPos &pos, Actor *player) {
+  if (!player) return;
+  TRY_CALL([&]() {
+    // Глаза там, где нас видит сервер: если блок далеко, клиент стоит на
+    // старом месте, а сервер уже перенёс нас к руде (телепорт-майнер).
+    glm::vec3 eye = *player->getPos();
+    const glm::vec3 center = glm::vec3(pos) + glm::vec3(0.5f);
+    if (glm::distance(eye, center) > 6.f)
+      eye = glm::vec3(pos.x + 0.5f, pos.y + 2.62f, pos.z + 0.5f);
+
+    const glm::vec2 rot =
+        MathUtils::getRots(eye, AABB(glm::vec3(pos), glm::vec3(1.f, 1.f, 1.f)));
+    mRots.x = rot.x;
+    mRots.y = rot.y;
+    mRots.z = rot.y;
+  });
+}
+
 void OreMinerV2::tickBreak(Actor *player, uint64_t /*now*/) {
   if (!mBreak.active || !player) return;
+
+  // Каждый тик — снова смотрим на блок. Клиент шлёт PlayerAuthInput с реальным
+  // поворотом камеры, и сервер валидирует удар именно по нему.
+  aimAt(mBreak.pos, player);
+
+  // Фаза «осмотрелись»: стоим на месте, ничего не ломаем, ждём, пока сервер
+  // примет нашу позицию рядом с блоком.
+  if (mBreak.settleLeft > 0) {
+    if (--mBreak.settleLeft > 0) return;
+
+    if (mSwing.mValue) player->swing();
+    // Старт ломания штатным путём игры: она сама пошлёт StartDestroyBlock,
+    // перепишет hit result под наш блок и начнёт считать прогресс.
+    TRY_CALL([&]() { BlockUtils::startDestroyBlock(glm::vec3(mBreak.pos), mBreak.face); });
+    mBreak.started = true;
+    return;
+  }
 
   if (mBreak.ticksLeft > 0) {
     --mBreak.ticksLeft;
@@ -2225,10 +2286,10 @@ void OreMinerV2::tickBreak(Actor *player, uint64_t /*now*/) {
     bool out = false;
     BlockPos bp = mBreak.pos;
     const int face = mBreak.face;
+    const glm::vec3 mineFrom = (NOW < mSpoofUntil) ? mSpoofPos : *player->getPos();
     TRY_CALL([&]() {
       if (auto gm = player->getGameMode())
-        gm->continueDestroyBlock(bp, static_cast<unsigned>(face),
-                                 *player->getPos(), out);
+        gm->continueDestroyBlock(bp, static_cast<unsigned>(face), mineFrom, out);
     });
 
     if (mBreak.ticksLeft > 0) return;
@@ -2253,8 +2314,20 @@ void OreMinerV2::finishBreak(Actor *player) {
   const bool verify = mBreak.verify;
   const bool decides = mBreak.decides;
   const int seenId = mBreak.seenId;
+  const uint32_t runtimeId = mBreak.runtimeId;
+  const bool started = mBreak.started;
   InvSnapshot before = std::move(mBreak.before);
   mBreak = BreakJob{}; // задание закрыто — дальше любые ранние return безопасны
+
+  // Проверка «сервер действительно снял блок» начнётся сразу после удара.
+  // Клиент предсказывает поломку мгновенно, поэтому судить можно только по
+  // тому, вернёт ли сервер руду обратно (см. BreakVerify).
+  if (started) {
+    mVerify.active = true;
+    mVerify.pos = pos;
+    mVerify.until = NOW + 900;
+    mVerify.tries = 0;
+  }
 
   if (mSwing.mValue && player) player->swing();
 
@@ -2286,8 +2359,11 @@ void OreMinerV2::finishBreak(Actor *player) {
         cit->mItemInHand = NetworkItemStackDescriptor(*toolStack);
         cit->mBlockPos = pos;
         cit->mFace = face;
-        cit->mTargetBlockRuntimeId = 0;
-        cit->mPlayerPos = player ? *player->getPos() : glm::vec3(0.f);
+        cit->mTargetBlockRuntimeId = runtimeId;
+        // Позиция в транзакции — та, где нас видит сервер.
+        cit->mPlayerPos = (NOW < mSpoofUntil)
+                              ? mSpoofPos
+                              : (player ? *player->getPos() : glm::vec3(0.f));
         cit->mClickPos = glm::vec3(0.5f, 1.0f, 0.5f);
         tp->mTransaction = std::move(cit);
         sender->sendToServer(tp.get());
@@ -2296,9 +2372,7 @@ void OreMinerV2::finishBreak(Actor *player) {
     }
   }
 
-  if (sender && slot >= 0 && slot != oldSlot)
-    if (auto r = PacketUtils::createMobEquipmentPacket(oldSlot))
-      sender->sendToServer(r.get());
+  if (slot >= 0 && slot != oldSlot) spoofSlotSafe(oldSlot);
 
   removeBlockIncremental(pos);
   mCurrentTarget = pos;
@@ -2319,10 +2393,14 @@ void OreMinerV2::finishBreak(Actor *player) {
 void OreMinerV2::cancelBreak(Actor *player) {
   if (!mBreak.active) return;
   const BlockPos pos = mBreak.pos;
+  const int slot = mBreak.slot;
+  const int oldSlot = mBreak.oldSlot;
+  const bool started = mBreak.started;
   if (player) {
     TRY_CALL([&]() {
       if (auto gm = player->getGameMode()) gm->stopDestroyBlock(pos);
     });
+    if (started && slot >= 0 && slot != oldSlot) spoofSlotSafe(oldSlot);
   }
   mBreak = BreakJob{};
 }
@@ -2359,20 +2437,25 @@ bool OreMinerV2::mineBlockAtPos(const BlockPos &pos, Actor *player,
   ItemStack *toolStack = container->getItem(bestTool);
   if (!toolStack) return false;
 
+  uint32_t runtimeId = 0;
+  TRY_CALL([&]() { runtimeId = block->getRuntimeId(); });
+
   glm::vec3 pp = *player->getPos();
   glm::vec3 mp = glm::vec3(pos.x + 0.5f, pos.y + 2.62f, pos.z + 0.5f);
   // Дистанция «от меня до руды» — для дампа (d=) и совета по Max Distance.
   mLastMineDist = glm::distance(pp, glm::vec3(pos) + glm::vec3(0.5f));
 
   // 1) TP to block (бот уже стоит там, куда надо — ему не надо)
-  if (teleport)
+  if (teleport) {
     straightLineTP(pp, mp, true);
-
-  // 2) Equip
-  if (bestTool != oldSlot) {
-    auto eq = PacketUtils::createMobEquipmentPacket(bestTool);
-    sender->sendToServer(eq.get());
+    // Сервер должен держать нас у блока, а клиент остаётся на месте.
+    mSpoofPos = mp;
+    mSpoofUntil = NOW + 5000;
   }
+
+  // 2) Equip: слот меняем и локально, иначе игра соберёт транзакцию с
+  // предметом из старого слота, а сервер держит в руке новый.
+  if (bestTool != oldSlot) spoofSlotSafe(bestTool);
 
   // 3) Swing
   if (mSwing.mValue) player->swing();
@@ -2405,17 +2488,14 @@ bool OreMinerV2::mineBlockAtPos(const BlockPos &pos, Actor *player,
   cit->mItemInHand = NetworkItemStackDescriptor(*toolStack);
   cit->mBlockPos = pos;
   cit->mFace = face;
-  cit->mTargetBlockRuntimeId = 0;
+  cit->mTargetBlockRuntimeId = runtimeId;
   cit->mPlayerPos = mp;
   cit->mClickPos = glm::vec3(0.5f, 1.0f, 0.5f);
   tp->mTransaction = std::move(cit);
   sender->sendToServer(tp.get());
 
   // 7) Restore slot
-  if (bestTool != oldSlot) {
-    auto r = PacketUtils::createMobEquipmentPacket(oldSlot);
-    sender->sendToServer(r.get());
-  }
+  if (bestTool != oldSlot) spoofSlotSafe(oldSlot);
 
   // 7.5) Auto Drop: мусор выкидываем сейчас — сервер видит нас у руды, вещи
   // упадут там, а не под ноги (иначе автоподбор поднял бы их обратно).
@@ -2426,6 +2506,7 @@ bool OreMinerV2::mineBlockAtPos(const BlockPos &pos, Actor *player,
     // стоим на месте
   } else if (!mFollow.mValue) {
     straightLineTP(mp, pp, false);
+    mSpoofUntil = 0;
   } else {
     player->setPosition(mp);
     auto sv = player->getStateVectorComponent();
@@ -2644,6 +2725,8 @@ void OreMinerV2::botReset(Actor *player) {
   mBotNextStep = 0;
   mBotMinedAt = 0;
   mBotWarnAt = 0;
+  mBotBreakTries = 0;
+  mVerify = BreakVerify{};
   mBotStatus.clear();
 }
 
@@ -2726,6 +2809,7 @@ bool OreMinerV2::botTick(Actor *player, uint64_t now) {
     }
 
     mBotTarget = cluster.front();
+    mBotBreakTries = 0;
     mCurrentCluster = cluster;
     mCurrentClusterIdx = 0;
     if (auto it = mFilteredBlocks.find(mBotTarget);
@@ -2769,7 +2853,7 @@ bool OreMinerV2::botTick(Actor *player, uint64_t now) {
       mBotCellTries = 0;
       if (mBotPocketStep == 0) {
         mBotPocketStep = 1;
-        mBotNextStep = now + kBotStepMs;
+        mBotNextStep = now + kBotCellSettleMs;
         return true;
       }
       mBotPhase = BotPhase::TeleportIn;
@@ -2795,9 +2879,12 @@ bool OreMinerV2::botTick(Actor *player, uint64_t now) {
             mBotTarget);
     if (mineBlockAtPos(cell, player, false)) {
       mBotCellTries = 0;
-      mBotNextStep = now + kBotStepMs;
+      // Клетка «сломалась» только по предсказанию клиента — даём серверу
+      // время откатить её, если он не согласен, и проверим ещё раз.
+      mBotNextStep = now + kBotCellSettleMs;
     } else {
       ++mBotCellTries;
+      mBotNextStep = now + kBotStepMs;
     }
     return true;
   }
@@ -2831,6 +2918,11 @@ bool OreMinerV2::botTick(Actor *player, uint64_t now) {
     if (survival) {
       mBotPhase = BotPhase::Mining;
       mBotAt = now;
+      // Полсекунды ничего не ломаем: сервер должен «увидеть» нас стоящими в
+      // кармане уже в выживании, иначе первый же удар придёт из прошлого
+      // состояния и будет отброшен.
+      mBotNextStep = now + kBotGmSettleMs;
+      mBotBreakTries = 0;
       mBotStatus = "Bot: mining";
       return true;
     }
@@ -2855,6 +2947,45 @@ bool OreMinerV2::botTick(Actor *player, uint64_t now) {
       tickBreak(player, now);
       return true;
     }
+
+    // Удар уже был — ждём, пока станет ясно, принял его сервер или откатил.
+    if (mVerify.active) {
+      if (now < mVerify.until) return true;
+      mVerify.active = false;
+
+      if (!isAirAt(mBotTarget)) {
+        // Руда вернулась: сервер удар не принял. Пробуем ещё пару раз (уже с
+        // подменой поворота и слота), потом честно пропускаем эту руду.
+        if (++mBotBreakTries <= 2) {
+          mBotStatus = "Bot: retry break";
+          spdlog::warn("[OreMinerV2][Bot] {} {} {}: сервер вернул блок, повтор {}/2",
+                       mBotTarget.x, mBotTarget.y, mBotTarget.z, mBotBreakTries);
+          if (startBreak(mBotTarget, player, false, false)) return true;
+        }
+        ChatUtils::displayClientMessage(
+            "§7[OreMinerV2] §eBot§7: руду §f{} {} {}§7 сервер не отдаёт "
+            "(откатывает удар) — пропускаю",
+            mBotTarget.x, mBotTarget.y, mBotTarget.z);
+        mMinedPositions.insert(mBotTarget);
+        mBotBreakTries = 0;
+        mBotPhase = BotPhase::BackToCreative;
+        mBotMinedAt = now;
+        mBotAt = now;
+        mBotGmTries = 0;
+        return true;
+      }
+
+      // Блок реально снят на сервере — вот теперь можно уходить.
+      mBotBreakTries = 0;
+      mBotPhase = BotPhase::BackToCreative;
+      mBotMinedAt = now;
+      mBotAt = now;
+      mBotGmTries = 0;
+      return true;
+    }
+
+    if (now < mBotNextStep) return true; // дали серверу «увидеть» нас в кармане
+
     if (isAirAt(mBotTarget)) {
       mBotPhase = BotPhase::BackToCreative;
       mBotMinedAt = now;
@@ -3521,6 +3652,23 @@ void OreMinerV2::onPacketOutEvent(PacketOutEvent &event) {
   if (event.mPacket->getId() == PacketID::MovePlayer) {
     auto pkt = event.getPacket<MovePlayerPacket>();
     mRots = {pkt->mRot.x, pkt->mRot.y, pkt->mYHeadRot};
+  }
+  // Пока ломаем — подменяем поворот в PlayerAuthInput на «смотрим на блок».
+  // Сервер валидирует удар по последнему auth-input, а камера у нас смотрит
+  // куда угодно; без подмены удар приходит «в пустоту» и сервер его не
+  // принимает (блок откатывается).
+  if (event.mPacket->getId() == PacketID::PlayerAuthInput &&
+      (mBreak.active || mVerify.active)) {
+    auto paip = event.getPacket<PlayerAuthInputPacket>();
+    paip->mRot = glm::vec2(mRots.x, mRots.y);
+    paip->mYHeadRot = mRots.z;
+    // Позиция: клиент остался на месте, а сервер должен держать нас у блока.
+    // Без этого следующий auth-input возвращает нас назад и удар «из пустоты»
+    // сервер отбрасывает (блок откатывается).
+    if (NOW < mSpoofUntil) {
+      paip->mPos = mSpoofPos;
+      paip->mPosDelta = glm::vec3(0.f);
+    }
   }
   // Ушёл /rtp (наш или набранный руками): следующий скачок позиции — его
   // телепорт, сторож сразу спустится на y=10, а не пошлёт второй /rtp.

@@ -564,10 +564,36 @@ bool OreMiner::mineBlockAtPos(const glm::ivec3& pos, Actor* player)
     glm::vec3 playerPos = *player->getPos();
     glm::vec3 minePos = { pos.x + 0.5f, pos.y + 2.62f, pos.z + 0.5f };
 
+    // Настоящий runtime id блока: сервер сверяет его в Destroy-транзакции.
+    uint32_t runtimeId = 0;
+    TRY_CALL([&]() { runtimeId = block->getRuntimeId(); });
+
+    // Запоминаем, куда вернуться. Возвращаемся не сразу, а когда блок реально
+    // снят (см. верх onBaseTickEvent).
+    mReturnPos = playerPos;
+    mHasReturnPos = true;
+    mFakePos = minePos;
+    mSpoofUntil = NOW + 5000;
+
     straightLineTP(playerPos, minePos, true);
 
+    // Слот: и локально, и серверу — иначе транзакция уходит с предметом из
+    // старого слота и сервер её не принимает.
     if (bestTool != oldSlot)
-        sender->sendToServer(PacketUtils::createMobEquipmentPacket(bestTool).get());
+    {
+        PacketUtils::spoofSlot(bestTool, false);
+        supplies->mSelectedSlot = bestTool;
+    }
+    mToolSlot = bestTool;
+
+    // Смотрим на блок уже с места удара: сервер валидирует удар по последнему
+    // PlayerAuthInput (позиция + поворот), а не по телепорт-пакету.
+    mAimPos = pos;
+    mHasAim = true;
+    TRY_CALL([&]() {
+        const glm::vec2 rot = MathUtils::getRots(minePos, AABB(glm::vec3(pos), glm::vec3(1.f, 1.f, 1.f)));
+        mRots = { rot.x, rot.y, rot.y };
+    });
 
     if (mSwing.mValue) player->swing();
 
@@ -590,15 +616,18 @@ bool OreMiner::mineBlockAtPos(const glm::ivec3& pos, Actor* player)
     cit->mActionType = ItemUseInventoryTransaction::ActionType::Destroy;
     cit->mSlot = bestTool;
     cit->mItemInHand = NetworkItemStackDescriptor(*container->getItem(bestTool));
-    cit->mBlockPos = pos; cit->mFace = face; cit->mTargetBlockRuntimeId = 0;
+    cit->mBlockPos = pos; cit->mFace = face; cit->mTargetBlockRuntimeId = runtimeId;
     cit->mPlayerPos = minePos; cit->mClickPos = { 0.5f, 1.0f, 0.5f };
     txnPkt->mTransaction = std::move(cit);
     sender->sendToServer(txnPkt.get());
 
     if (bestTool != oldSlot)
-        sender->sendToServer(PacketUtils::createMobEquipmentPacket(oldSlot).get());
+    {
+        PacketUtils::spoofSlot(oldSlot, false);
+        supplies->mSelectedSlot = oldSlot;
+    }
 
-    straightLineTP(minePos, playerPos, false);
+    // Домой не уходим: ждём подтверждения (блок должен стать воздухом).
     return true;
 }
 
@@ -751,6 +780,18 @@ void OreMiner::onBaseTickEvent(BaseTickEvent& event)
         return;
     }
 
+    // === Возврат после удара ===
+    // Ломали блок вдалеке: стоим на месте удара, пока не станет воздухом (или
+    // не кончатся повторы). Домой — только после этого.
+    if (mHasReturnPos && !mIsMiningBlock)
+    {
+        straightLineTP(*player->getPos(), mReturnPos, false);
+        mHasReturnPos = false;
+        mHasAim = false;
+        mAimPos = { INT_MAX, INT_MAX, INT_MAX };
+        mSpoofUntil = 0;
+    }
+
     // Middle-click → add/remove custom block
     {
         bool down = GetAsyncKeyState(VK_MBUTTON) & 0x8000;
@@ -835,6 +876,10 @@ void OreMiner::onBaseTickEvent(BaseTickEvent& event)
         }
         else if (mWaitingForBreak)
         {
+            // Ждём подтверждения, стоя у блока: продлеваем подмену позиции,
+            // иначе сервер вернёт нас домой и удар будет «из пустоты».
+            if (mHasReturnPos) mSpoofUntil = NOW + 5000;
+
             uint64_t elapsed = NOW - mWaitStartTime;
             uint64_t timeout = static_cast<uint64_t>(mServerTimeout.mValue);
 
@@ -1026,15 +1071,35 @@ void OreMiner::onPacketOutEvent(PacketOutEvent& event)
     }
     else if (event.mPacket->getId() == PacketID::PlayerAuthInput)
     {
-        if (mIsMiningBlock && mCurrentBlockPos.x != INT_MAX)
+        // mAimPos — «только что телепортировались и бьём этот блок», даже если
+        // mIsMiningBlock ещё не выставлен (вейн-майнер, первый удар).
+        const bool aiming = mHasAim || (mIsMiningBlock && mCurrentBlockPos.x != INT_MAX);
+        if (aiming)
         {
+            const glm::ivec3 aimPos = mHasAim ? mAimPos : mCurrentBlockPos;
             auto player = ClientInstance::get()->getLocalPlayer();
             if (!player) return;
             auto paip = event.getPacket<PlayerAuthInputPacket>();
-            auto blockAABB = AABB(glm::vec3(mCurrentBlockPos), glm::vec3(1, 1, 1));
-            glm::vec2 rotations = MathUtils::getRots(*player->getPos(), blockAABB);
+
+            // Считаем поворот с той точки, где нас видит сервер: если блок
+            // далеко, клиент физически стоит на старом месте, а сервер уже
+            // перенёс нас к блоку.
+            glm::vec3 eye = *player->getPos();
+            const glm::vec3 center = glm::vec3(aimPos) + glm::vec3(0.5f);
+            if (glm::distance(eye, center) > 6.f)
+                eye = glm::vec3(aimPos.x + 0.5f, aimPos.y + 2.62f, aimPos.z + 0.5f);
+
+            auto blockAABB = AABB(glm::vec3(aimPos), glm::vec3(1, 1, 1));
+            glm::vec2 rotations = MathUtils::getRots(eye, blockAABB);
             paip->mRot = rotations;
             paip->mYHeadRot = rotations.y;
+
+            // Позиция тоже наша: сервер держит нас там, куда мы телепортнулись.
+            if (mHasReturnPos && NOW < mSpoofUntil)
+            {
+                paip->mPos = mFakePos;
+                paip->mPosDelta = glm::vec3(0.f);
+            }
         }
     }
 }

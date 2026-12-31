@@ -127,7 +127,7 @@ int MathUtils::random(int min, int max)
 
 std::vector<glm::vec2> MathUtils::getBoxPoints(const AABB& aabb) {
     ClientInstance* ci = ClientInstance::get();
-    if (!ci->getLocalPlayer()) return {};
+    if (!ci || !ci->getLocalPlayer()) return {};
 
     auto& corrected = RenderUtils::transform.mMatrix;
 
