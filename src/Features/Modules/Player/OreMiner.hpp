@@ -16,7 +16,9 @@ class OreMiner : public ModuleBase<OreMiner>
 {
 public:
     NumberSetting mRange        = NumberSetting("Range", "Max distance to mine blocks", 12.f, 2.f, 32.f, 1.f);
-    NumberSetting mDestroySpeed = NumberSetting("Destroy Speed", "Break threshold", 1.f, 0.01f, 1.f, 0.01f);
+    // "Destroy Speed" убран: ломание теперь идёт настоящим ванильным
+    // путём (progress крутит клиент по реальной скорости инструмента),
+    // ручной порог больше не нужен и только провоцировал откаты.
     NumberSetting mStepDistance = NumberSetting("Step Distance", "TP step", 8.f, 1.f, 12.f, 0.5f);
     BoolSetting   mVeinMiner    = BoolSetting("Vein Miner", "Break all connected blocks of same type", false);
     NumberSetting mMineDelay    = NumberSetting("Mine Delay", "Delay between blocks (ms)", 50.f, 0.f, 500.f, 10.f);
@@ -55,7 +57,7 @@ public:
     OreMiner() : ModuleBase("OreMiner", "Mine any block at any distance", ModuleCategory::Player, 0, false)
     {
         addSettings(
-            &mRange, &mDestroySpeed, &mStepDistance, &mServerTimeout, &mSwing, &mHotbarOnly,
+            &mRange, &mStepDistance, &mServerTimeout, &mSwing, &mHotbarOnly,
             &mVeinMiner, &mMineDelay, &mBlocksPerTick,
             &mRenderBlock, &mDrawPath, &mRenderTargets, &mShowBlockList, &mFOV,
             &mToolSaver, &mMinToolDurability, &mDebug,
@@ -113,7 +115,6 @@ public:
     static inline glm::ivec3 mCurrentBlockPos = {INT_MAX,INT_MAX,INT_MAX};
     int mCurrentBlockFace = -1;
     float mBreakingProgress = 0.f;
-    float mCurrentDestroySpeed = 1.f;
     static inline bool mIsMiningBlock = false;
     bool mShouldSpoofSlot = true;
     int mPreviousSlot = -1;
@@ -122,6 +123,19 @@ public:
     bool mWaitingForBreak = false;
     uint64_t mWaitStartTime = 0;
     int mWaitRetries = 0;
+    // Сервер откатил наш сломанный блок (предсказание сломалось, а сервер
+    // вернул блок): это ломать заново, а не ждать вечно.
+    bool mSawBreakAir = false;
+    uint64_t mSawBreakAirAt = 0;
+    uint64_t mRetryAt = 0;      // пауза после отката: когда ломаем снова
+    int mMineAttempts = 0;      // попыток ломания текущего блока
+    // Куда вернуть игрока после ванильной копки далёкой цели: GameMode
+    // смотрит КЛИЕНТСКУЮ позицию, поэтому на время ломания клиент стоит
+    // у блока (setPosition), а после — возвращается домой.
+    glm::vec3 mMineHomePos{0.f};
+    bool mMineHomeValid = false;
+    int mMineTicks = 0;          // тиков ломания текущей попытки
+    int mRequiredTicks = 0;     // сторожевой тайм-аут (=ceil(1/rate)+2)
     std::string mPendingVeinBlockName;
 
     glm::vec3 mRots = {0,0,0};
@@ -151,7 +165,17 @@ public:
 
     std::shared_ptr<class MovePlayerPacket> createPacketForPos(glm::vec3 pos);
     void straightLineTP(glm::vec3 from, glm::vec3 to, bool save);
+    // Настоящее ванильное ломание (GameMode start/continue каждый тик).
+    // Возвращает false только если цель уже ушла/инвентарь недоступен;
+    // серверный откат обрабатывается конечным автоматом ломания ниже.
     bool mineBlockAtPos(const glm::ivec3& pos, Actor* player);
+    // Старт одной попытки ломания: инструмент, позиция, ванильный start.
+    bool beginMineAttempt(const glm::ivec3& pos, Actor* player);
+    // Сервер откатил блок: пауза и ещё попытка, или сдача цели после 3.
+    void mineRollbackRetry(Actor* player, uint64_t now);
+    // Вернуть клиента (и сервер) домой с позиции ломания, если уезжали.
+    void restoreHomePos(Actor* player);
+    bool isBlockOrAir(const glm::ivec3& pos); // true=воздух/нет блока
     int  getMiningToolSlot(Block* block);
     void notifyToolStop();
     glm::ivec3 findBestTarget(Actor* player);

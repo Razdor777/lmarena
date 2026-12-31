@@ -32,6 +32,8 @@
 #include <Utils/MiscUtils/NotifyUtils.hpp>
 #include <Utils/MiscUtils/RenderUtils.hpp>
 #include <Utils/MiscUtils/ColorUtils.hpp>
+#include <spdlog/spdlog.h>
+#include <cmath>
 
 static std::string stripNS(const std::string& name)
 {
@@ -186,6 +188,13 @@ void OreMiner::onEnable()
     mWaitingForBreak = false;
     mWaitStartTime = 0;
     mWaitRetries = 0;
+    mSawBreakAir = false;
+    mSawBreakAirAt = 0;
+    mRetryAt = 0;
+    mMineAttempts = 0;
+    mMineTicks = 0;
+    mRequiredTicks = 0;
+    mMineHomeValid = false;
     mPendingVeinBlockName.clear();
     mVeinQueue.clear();
     mLastMineTime = 0;
@@ -216,6 +225,7 @@ void OreMiner::onDisable()
 
     auto player = ClientInstance::get()->getLocalPlayer();
     if (player && mIsMiningBlock) player->getGameMode()->stopDestroyBlock(mCurrentBlockPos);
+    if (player) restoreHomePos(player);
 
     mIsMiningBlock = false;
     mCurrentBlockPos = { INT_MAX, INT_MAX, INT_MAX };
@@ -223,6 +233,12 @@ void OreMiner::onDisable()
     mBreakingProgress = 0;
     mWaitingForBreak = false;
     mWaitRetries = 0;
+    mSawBreakAir = false;
+    mSawBreakAirAt = 0;
+    mRetryAt = 0;
+    mMineAttempts = 0;
+    mMineTicks = 0;
+    mRequiredTicks = 0;
     mPendingVeinBlockName.clear();
     mVeinQueue.clear();
     mLastMineTime = 0;
@@ -541,65 +557,93 @@ void OreMiner::notifyToolStop()
     NotifyUtils::notify("OreMiner: no tool with enough durability — mining paused!", 3.f, Notification::Type::Warning);
 }
 
-bool OreMiner::mineBlockAtPos(const glm::ivec3& pos, Actor* player)
+// Старт одной попытки ломания настоящим ванильным путём:
+// телепорт к блоку -> лучший инструмент -> BlockUtils::startDestroyBlock.
+// Прогресс дальше крутит ванильный клиент (continueDestroyBlock каждый тик
+// в onBaseTickEvent) — ровно как зажатая ЛКМ у обычного игрока. Никаких
+// StopDestroy+DestroyTransaction в одном тике: именно их сервер откатывал.
+bool OreMiner::beginMineAttempt(const glm::ivec3& pos, Actor* player)
 {
-    auto sender = ClientInstance::get()->getPacketSender();
     auto source = ClientInstance::get()->getBlockSource();
-    if (!sender || !source) return false;
+    if (!source || !player || !player->getPos()) return false;
 
-    Block* block = source->getBlock(pos);
-    if (!block || block->mLegacy->isAir()) return false;
-
-    int face = BlockUtils::getExposedFace(pos);
-    if (face == -1) face = 1;
-
-    auto supplies = player->getSupplies();
-    if (!supplies) return false;
-    auto container = supplies->getContainer();
-    if (!container) return false;
+    Block* block = nullptr;
+    bool ok = false;
+    TRY_CALL([&]() { block = source->getBlock(pos); ok = !!block; });
+    if (!ok || !block || !block->mLegacy || block->mLegacy->isAir()) return false;
 
     int bestTool = getMiningToolSlot(block);
     if (bestTool == -1) return false;
-    int oldSlot = supplies->mSelectedSlot;
-    glm::vec3 playerPos = *player->getPos();
+
+    int face = BlockUtils::getExposedFace(pos);
+    mCurrentBlockFace = face != -1 ? face : 1;
+    mCurrentBlockPos = pos;
+    mToolSlot = bestTool;
+
+    auto supplies = player->getSupplies();
+    if (!supplies) return false;
+    if (mPreviousSlot < 0) mPreviousSlot = supplies->mSelectedSlot;
+    supplies->mSelectedSlot = bestTool;
+
+    // Сервер считает время ломания по тому предмету, что в руке ПО ЕГО
+    // ДАННЫМ: без пакета экипировки клиент сломает быстрее, чем сервер
+    // ждёт от предмета в руке, и откатит блок. Шлём явно, как раньше.
+    if (bestTool != mPreviousSlot)
+    {
+        if (auto* sender = ClientInstance::get()->getPacketSender())
+        {
+            auto eq = PacketUtils::createMobEquipmentPacket(bestTool);
+            if (eq) sender->sendToServer(eq.get());
+        }
+    }
+
     glm::vec3 minePos = { pos.x + 0.5f, pos.y + 2.62f, pos.z + 0.5f };
 
-    straightLineTP(playerPos, minePos, true);
+    // Ванильный GameMode смотрит КЛИЕНТСКУЮ позицию: пакеты телепорта
+    // двигают только серверную копию игрока, и start/continueDestroyBlock
+    // с «далёким» клиентом прогресс не крутят. Для далёких целей ставим
+    // клиента туда же (setPosition), дом запоминаем для возврата после
+    // копки. Близкие цели (<5.5) обходятся без телепортов вообще.
+    {
+        glm::vec3 center = glm::vec3(pos) + glm::vec3(0.5f);
+        if (glm::distance(*player->getPos(), center) > 5.5f)
+        {
+            if (!mMineHomeValid)
+            {
+                mMineHomePos = *player->getPos();
+                mMineHomeValid = true;
+            }
+            straightLineTP(*player->getPos(), minePos, true);
+            TRY_CALL([&]()
+            {
+                player->setPosition(minePos);
+                if (auto* sv = player->getStateVectorComponent())
+                    sv->mVelocity = glm::vec3(0.f);
+            });
+        }
+    }
 
-    if (bestTool != oldSlot)
-        sender->sendToServer(PacketUtils::createMobEquipmentPacket(bestTool).get());
+    float rate = ItemUtils::getDestroySpeed(bestTool, block);
+    if (!(rate > 0.f)) rate = 0.01f;
+    if (rate > 1.f) rate = 1.f;
+    mRequiredTicks = static_cast<int>(std::ceil(1.0f / rate)) + 2;
+    if (mRequiredTicks < 3) mRequiredTicks = 3;
+    mMineTicks = 0;
+    ++mMineAttempts;
+    mSawBreakAir = false;
+    mSawBreakAirAt = 0;
+    mBreakingProgress = 0.f;
 
-    if (mSwing.mValue) player->swing();
-
-    auto startPkt = MinecraftPackets::createPacket<PlayerActionPacket>();
-    startPkt->mPos = pos; startPkt->mResultPos = pos; startPkt->mFace = face;
-    startPkt->mAction = static_cast<PlayerActionType>(0);
-    startPkt->mRuntimeId = player->getRuntimeID();
-    startPkt->mtIsFromServerPlayerMovementSystem = false;
-    sender->sendToServer(startPkt.get());
-
-    auto stopPkt = MinecraftPackets::createPacket<PlayerActionPacket>();
-    stopPkt->mPos = pos; stopPkt->mResultPos = pos; stopPkt->mFace = face;
-    stopPkt->mAction = PlayerActionType::StopDestroyBlock;
-    stopPkt->mRuntimeId = player->getRuntimeID();
-    stopPkt->mtIsFromServerPlayerMovementSystem = false;
-    sender->sendToServer(stopPkt.get());
-
-    auto txnPkt = MinecraftPackets::createPacket<InventoryTransactionPacket>();
-    auto cit = std::make_unique<ItemUseInventoryTransaction>();
-    cit->mActionType = ItemUseInventoryTransaction::ActionType::Destroy;
-    cit->mSlot = bestTool;
-    cit->mItemInHand = NetworkItemStackDescriptor(*container->getItem(bestTool));
-    cit->mBlockPos = pos; cit->mFace = face; cit->mTargetBlockRuntimeId = 0;
-    cit->mPlayerPos = minePos; cit->mClickPos = { 0.5f, 1.0f, 0.5f };
-    txnPkt->mTransaction = std::move(cit);
-    sender->sendToServer(txnPkt.get());
-
-    if (bestTool != oldSlot)
-        sender->sendToServer(PacketUtils::createMobEquipmentPacket(oldSlot).get());
-
-    straightLineTP(minePos, playerPos, false);
+    TRY_CALL([&]() { BlockUtils::startDestroyBlock(pos, mCurrentBlockFace); });
+    if (mSwing.mValue) TRY_CALL([&]() { player->swing(); });
     return true;
+}
+
+bool OreMiner::mineBlockAtPos(const glm::ivec3& pos, Actor* player)
+{
+    // Совместимость со старыми вызывающими (VeinMiner/пигмент): старт попытки
+    // и переход в состояние ломания. Дальше прогресс ведёт onBaseTickEvent.
+    return beginMineAttempt(pos, player);
 }
 
 // =========================================================
@@ -709,6 +753,68 @@ glm::ivec3 OreMiner::findBestTarget(Actor* player)
     return { INT_MAX, INT_MAX, INT_MAX };
 }
 
+
+// Блок стал воздухом/исчез (предсказание клиента или сервер прислал).
+bool OreMiner::isBlockOrAir(const glm::ivec3& pos)
+{
+    bool r = false;
+    TRY_CALL([&]() {
+        auto* src = ClientInstance::get()->getBlockSource();
+        if (!src) return;
+        Block* b = src->getBlock(pos);
+        r = !b || !b->mLegacy || b->mLegacy->isAir();
+    });
+    return r;
+}
+
+// Сервер откатил сломанный блок: стоп ломания, пауза и ещё попытка с тем же
+// инструментом. После исчерпания попыток блок идёт в protected и мы идём
+// дальше, а не крутим один и тот же блок вечно.
+void OreMiner::mineRollbackRetry(Actor* player, uint64_t now)
+{
+    spdlog::warn("[OreMiner] сервер откатил блок {} {} {} (попытка {}/3)",
+                 mCurrentBlockPos.x, mCurrentBlockPos.y, mCurrentBlockPos.z,
+                 mMineAttempts);
+    if (player) TRY_CALL([&]() { player->getGameMode()->stopDestroyBlock(mCurrentBlockPos); });
+    mSawBreakAir = false;
+    mSawBreakAirAt = 0;
+    mMineTicks = 0;
+    if (mMineAttempts >= 3)
+    {
+        mProtectedPositions.insert(mCurrentBlockPos);
+        mFoundBlocks.erase(mCurrentBlockPos);
+        mIsMiningBlock = false;
+        mWaitingForBreak = false;
+        mWaitRetries = 0;
+        mMineAttempts = 0;
+        mCurrentBlockPos = { INT_MAX, INT_MAX, INT_MAX };
+        mBreakingProgress = 0;
+        mShouldSpoofSlot = true;
+        mPendingVeinBlockName.clear();
+        mLastMineTime = now;
+        restoreHomePos(player);
+        return;
+    }
+    mRetryAt = now + 450;
+    mWaitingForBreak = false;
+    mLastMineTime = now;
+}
+
+// Вернуть игрока домой после копки далёкой цели (если уезжали за ней).
+void OreMiner::restoreHomePos(Actor* player)
+{
+    if (!mMineHomeValid || !player) return;
+    mMineHomeValid = false;
+    if (!player->getPos()) return;
+    straightLineTP(*player->getPos(), mMineHomePos, false);
+    TRY_CALL([&]()
+    {
+        player->setPosition(mMineHomePos);
+        if (auto* sv = player->getStateVectorComponent())
+            sv->mVelocity = glm::vec3(0.f);
+    });
+}
+
 // =========================================================
 // MAIN TICK
 // =========================================================
@@ -796,146 +902,181 @@ void OreMiner::onBaseTickEvent(BaseTickEvent& event)
         }
     }
 
-    // === Mining in progress ===
+    // === Mining in progress (настоящее ванильное ломание) ===
+    // Прогресс крутит ванильный клиент: start один раз, continue каждый тик.
+    // Никакого ручного destroyBlock — сервер видел прогресс 0 и мгновенную
+    // поломку, потому и откатывал после пары блоков.
     if (mIsMiningBlock)
     {
-        Block* block = source->getBlock(mCurrentBlockPos);
+        const uint64_t now = NOW;
 
-        if (!block || !isTargetLegacy(block->mLegacy))
+        if (mCurrentBlockPos.x == INT_MAX ||
+            !player->getPos() ||
+            glm::distance(*player->getPos(),
+                          glm::vec3(mCurrentBlockPos) + 0.5f) > 6.f)
         {
-            player->getGameMode()->stopDestroyBlock(mCurrentBlockPos);
-
-            if (mVeinMiner.mValue && mVeinQueue.empty() && !mPendingVeinBlockName.empty())
-            {
-                static const glm::ivec3 offsets[] = {
-                    {1,0,0}, {-1,0,0}, {0,1,0}, {0,-1,0}, {0,0,1}, {0,0,-1}
-                };
-                for (const auto& off : offsets)
-                {
-                    glm::ivec3 neighbor = mCurrentBlockPos + off;
-                    Block* nBlock = source->getBlock(neighbor);
-                    if (!nBlock || nBlock->mLegacy->isAir()) continue;
-                    std::string nName = stripNS(nBlock->mLegacy->getmName());
-                    if (nName != stripNS(mPendingVeinBlockName)) continue;
-                    auto vein = getConnectedVein(neighbor);
-                    for (auto& vp : vein) mVeinQueue.push_back(vp);
-                    break;
-                }
-            }
-
-            mFoundBlocks.erase(mCurrentBlockPos);
+            // Игрока откатило/позиция сломалась — не добиваем блок «издалека».
+            if (player && mCurrentBlockPos.x != INT_MAX)
+                TRY_CALL([&]() { player->getGameMode()->stopDestroyBlock(mCurrentBlockPos); });
             mIsMiningBlock = false;
-            mWaitingForBreak = false;
-            mWaitRetries = 0;
             mCurrentBlockPos = { INT_MAX, INT_MAX, INT_MAX };
+            mMineAttempts = 0;
+            mMineTicks = 0;
+            mSawBreakAir = false;
             mBreakingProgress = 0;
             mShouldSpoofSlot = true;
-            mLastMineTime = NOW;
-            mPendingVeinBlockName.clear();
-        }
-        else if (mWaitingForBreak)
-        {
-            uint64_t elapsed = NOW - mWaitStartTime;
-            uint64_t timeout = static_cast<uint64_t>(mServerTimeout.mValue);
-
-            if (elapsed >= timeout)
-            {
-                mWaitRetries++;
-                if (mWaitRetries >= 3)
-                {
-                    mProtectedPositions.insert(mCurrentBlockPos);
-                    mFoundBlocks.erase(mCurrentBlockPos);
-                    player->getGameMode()->stopDestroyBlock(mCurrentBlockPos);
-                    mIsMiningBlock = false;
-                    mWaitingForBreak = false;
-                    mWaitRetries = 0;
-                    mCurrentBlockPos = { INT_MAX, INT_MAX, INT_MAX };
-                    mBreakingProgress = 0;
-                    mShouldSpoofSlot = true;
-                    mPendingVeinBlockName.clear();
-                }
-                else
-                {
-                    if (!mineBlockAtPos(mCurrentBlockPos, player))
-                    {
-                        player->getGameMode()->stopDestroyBlock(mCurrentBlockPos);
-                        mIsMiningBlock = false;
-                        mWaitingForBreak = false;
-                        mWaitRetries = 0;
-                        mCurrentBlockPos = { INT_MAX, INT_MAX, INT_MAX };
-                        mBreakingProgress = 0;
-                        mShouldSpoofSlot = true;
-                        mPendingVeinBlockName.clear();
-                        notifyToolStop();
-                        return;
-                    }
-                    mWaitStartTime = NOW;
-                }
-            }
+            mLastMineTime = now;
+            restoreHomePos(player);
             return;
         }
-        else
+
+        const bool isAir = isBlockOrAir(mCurrentBlockPos);
+        if (isAir)
         {
-            int bestTool = getMiningToolSlot(block);
-            if (bestTool == -1)
+            // Предсказание клиента: ванильный клиент гасит блок при
+            // progress==1 и сам шлёт stop. Сервер либо принимает (остаётся
+            // воздух), либо откатывает (блок возвращается) — ждём подтверждения.
+            if (!mSawBreakAir)
             {
-                player->getGameMode()->stopDestroyBlock(mCurrentBlockPos);
+                mSawBreakAir = true;
+                mSawBreakAirAt = now;
+                TRY_CALL([&]() { player->getGameMode()->stopDestroyBlock(mCurrentBlockPos); });
+                return;
+            }
+            if (now - mSawBreakAirAt >= 700)
+            {
+                // Действительно сломан: vein-расширений и чистка — как раньше.
+                if (mVeinMiner.mValue && mVeinQueue.empty() && !mPendingVeinBlockName.empty())
+                {
+                    static const glm::ivec3 offsets[] = {
+                        {1,0,0}, {-1,0,0}, {0,1,0}, {0,-1,0}, {0,0,1}, {0,0,-1}
+                    };
+                    for (const auto& off : offsets)
+                    {
+                        glm::ivec3 neighbor = mCurrentBlockPos + off;
+                        Block* nBlock = source->getBlock(neighbor);
+                        if (!nBlock || nBlock->mLegacy->isAir()) continue;
+                        std::string nName = stripNS(nBlock->mLegacy->getmName());
+                        if (nName != stripNS(mPendingVeinBlockName)) continue;
+                        auto vein = getConnectedVein(neighbor);
+                        for (auto& vp : vein) mVeinQueue.push_back(vp);
+                        break;
+                    }
+                }
+
+                mFoundBlocks.erase(mCurrentBlockPos);
                 mIsMiningBlock = false;
+                mWaitingForBreak = false;
+                mWaitRetries = 0;
+                mMineAttempts = 0;
+                mMineTicks = 0;
+                mSawBreakAir = false;
                 mCurrentBlockPos = { INT_MAX, INT_MAX, INT_MAX };
                 mBreakingProgress = 0;
                 mShouldSpoofSlot = true;
+                mLastMineTime = now;
                 mPendingVeinBlockName.clear();
-                notifyToolStop();
-                return;
-            }
-            if (mShouldSpoofSlot) { PacketUtils::spoofSlot(bestTool, false); mShouldSpoofSlot = false; return; }
-            mToolSlot = bestTool;
-
-            float destroySpeed = ItemUtils::getDestroySpeed(bestTool, block);
-            mCurrentDestroySpeed = mDestroySpeed.mValue;
-            mBreakingProgress += destroySpeed;
-
-            if (mBreakingProgress >= mCurrentDestroySpeed)
-            {
-                int face = BlockUtils::getExposedFace(mCurrentBlockPos);
-                if (face == -1) face = 0;
-                float dist = glm::distance(*player->getPos(), glm::vec3(mCurrentBlockPos) + glm::vec3(0.5f));
-
-                mPendingVeinBlockName = block->mLegacy->getmName();
-
-                if (dist > 6.0f)
-                {
-                    if (mineBlockAtPos(mCurrentBlockPos, player))
-                    {
-                        mWaitingForBreak = true;
-                        mWaitStartTime = NOW;
-                        mWaitRetries = 0;
-                    }
-                    else
-                    {
-                        player->getGameMode()->stopDestroyBlock(mCurrentBlockPos);
-                        mIsMiningBlock = false;
-                        mCurrentBlockPos = { INT_MAX, INT_MAX, INT_MAX };
-                        mShouldSpoofSlot = true;
-                        mPendingVeinBlockName.clear();
-                        notifyToolStop();
-                    }
-                }
-                else
-                {
-                    supplies->mSelectedSlot = bestTool;
-                    if (mSwing.mValue) player->swing();
-                    BlockUtils::destroyBlock(mCurrentBlockPos, face, false);
-                    supplies->mSelectedSlot = mPreviousSlot;
-                }
-
-                mBreakingProgress = 0;
-                return;
+                restoreHomePos(player);
             }
             return;
         }
+
+        if (mSawBreakAir)
+        {
+            // Блок вернулся — сервер его откатил. Ломать заново той же
+            // дорогой, а не считать «почти сломался».
+            mineRollbackRetry(player, now);
+            return;
+        }
+
+        Block* block = source->getBlock(mCurrentBlockPos);
+        if (!block || !isTargetLegacy(block->mLegacy))
+        {
+            // Блок в мире больше не цель (перезапись мира и т.п.) — сдаём.
+            player->getGameMode()->stopDestroyBlock(mCurrentBlockPos);
+            mFoundBlocks.erase(mCurrentBlockPos);
+            mIsMiningBlock = false;
+            mMineAttempts = 0;
+            mMineTicks = 0;
+            mCurrentBlockPos = { INT_MAX, INT_MAX, INT_MAX };
+            mBreakingProgress = 0;
+            mShouldSpoofSlot = true;
+            mLastMineTime = now;
+            mPendingVeinBlockName.clear();
+            restoreHomePos(player);
+            return;
+        }
+
+        int bestTool = getMiningToolSlot(block);
+        if (bestTool == -1)
+        {
+            player->getGameMode()->stopDestroyBlock(mCurrentBlockPos);
+            mIsMiningBlock = false;
+            mCurrentBlockPos = { INT_MAX, INT_MAX, INT_MAX };
+            mBreakingProgress = 0;
+            mShouldSpoofSlot = true;
+            mPendingVeinBlockName.clear();
+            restoreHomePos(player);
+            notifyToolStop();
+            return;
+        }
+        mToolSlot = bestTool;
+        mBreakingProgress = mMineTicks > 0
+            ? std::min(1.f, 1.f - static_cast<float>(mMineTicks) / 100.f)
+            : 0.f;
+
+        ++mMineTicks;
+        if (mSwing.mValue && (mMineTicks % 4) == 0)
+            TRY_CALL([&]() { player->swing(); });
+
+        TRY_CALL([&]() {
+            if (auto* gm = player->getGameMode())
+            {
+                bool destroyed = false;
+                gm->continueDestroyBlock(mCurrentBlockPos,
+                                         static_cast<unsigned int>(mCurrentBlockFace),
+                                         *player->getPos(), destroyed);
+            }
+        });
+
+        if (mRequiredTicks > 0 && mMineTicks >= mRequiredTicks)
+        {
+            // Легальное время прошло, а блок стоит: клиент сломался/не видит
+            // его. Сброс прогресса и новая попытка той же дорогой.
+            mineRollbackRetry(player, now);
+        }
+        return;
     }
 
+    // === Retry после отката сервера ===
+    if (!mIsMiningBlock && mRetryAt != 0 && mCurrentBlockPos.x != INT_MAX)
+    {
+        uint64_t now = NOW;
+        if (now < mRetryAt) return;
+        Block* rb = source->getBlock(mCurrentBlockPos);
+        if (rb && isTargetLegacy(rb->mLegacy))
+        {
+            if (!beginMineAttempt(mCurrentBlockPos, player))
+            {
+                notifyToolStop();
+                mCurrentBlockPos = { INT_MAX, INT_MAX, INT_MAX };
+                mMineAttempts = 0;
+                mRetryAt = 0;
+                return;
+            }
+            mIsMiningBlock = true;
+            mWaitingForBreak = false;
+            mShouldSpoofSlot = false;
+            mRetryAt = 0;
+        }
+        else
+        {
+            mCurrentBlockPos = { INT_MAX, INT_MAX, INT_MAX };
+            mMineAttempts = 0;
+            mRetryAt = 0;
+        }
+        return;
+    }
     // === Vein queue ===
     if (!mIsMiningBlock && mVeinMiner.mValue && !mVeinQueue.empty())
     {
@@ -950,18 +1091,24 @@ void OreMiner::onBaseTickEvent(BaseTickEvent& event)
             return;
         }
 
-        int blocksThisTick = static_cast<int>(mBlocksPerTick.mValue);
-        for (int b = 0; b < blocksThisTick && !mVeinQueue.empty(); b++)
+        // Ломаем через тот же конечный автомат: один блок за раз, пока
+        // сервер не подтвердит (иначе очередь «съедает» откаченные блоки).
+        glm::ivec3 veinPos = mVeinQueue.front();
+        mVeinQueue.pop_front();
+        Block* vBlock = source->getBlock(veinPos);
+        if (vBlock && isTargetLegacy(vBlock->mLegacy))
         {
-            glm::ivec3 veinPos = mVeinQueue.front();
-            mVeinQueue.pop_front();
-
-            Block* vBlock = source->getBlock(veinPos);
-            if (vBlock && isTargetLegacy(vBlock->mLegacy))
-            {
-                if (!mineBlockAtPos(veinPos, player)) { notifyToolStop(); break; }
-                mFoundBlocks.erase(veinPos);
-            }
+            mPendingVeinBlockName = vBlock->mLegacy->getmName();
+            if (!beginMineAttempt(veinPos, player)) { notifyToolStop(); mLastMineTime = now; return; }
+            mIsMiningBlock = true;
+            mWaitingForBreak = false;
+            mShouldSpoofSlot = false;
+            mWaitRetries = 0;
+            mFoundBlocks.erase(veinPos);
+        }
+        else
+        {
+            mFoundBlocks.erase(veinPos);
         }
         mLastMineTime = now;
         return;
@@ -984,35 +1131,16 @@ void OreMiner::onBaseTickEvent(BaseTickEvent& event)
 
         mPendingVeinBlockName = targetBlock->mLegacy->getmName();
 
-        float dist = glm::distance(*player->getPos(), glm::vec3(target) + glm::vec3(0.5f));
-        if (dist > 6.0f)
-        {
-            if (!mineBlockAtPos(target, player)) { notifyToolStop(); return; }
-            mCurrentBlockPos = target;
-            mIsMiningBlock = true;
-            mWaitingForBreak = true;
-            mWaitStartTime = NOW;
-            mWaitRetries = 0;
-            mBreakingProgress = 0;
-            mShouldSpoofSlot = true;
-        }
-        else
-        {
-            mCurrentBlockPos = target;
-            mCurrentBlockFace = BlockUtils::getExposedFace(target);
-            if (mCurrentBlockFace == -1) mCurrentBlockFace = 0;
-            mIsMiningBlock = true;
-            mBreakingProgress = 0;
-            mShouldSpoofSlot = true;
-            mWaitingForBreak = false;
-            mWaitRetries = 0;
-
-            PacketUtils::spoofSlot(toolSlot, false);
-            mShouldSpoofSlot = false;
-            mToolSlot = toolSlot;
-
-            BlockUtils::startDestroyBlock(target, mCurrentBlockFace);
-        }
+        // Один путь для близких и далёких целей: beginMineAttempt сам
+        // телепортируется к блоку, ставит инструмент и стартует ванильное
+        // ломание. Никакого ручного destroyBlock по таймеру.
+        if (!beginMineAttempt(target, player)) { notifyToolStop(); return; }
+        mCurrentBlockPos = target;
+        mIsMiningBlock = true;
+        mWaitingForBreak = false;
+        mShouldSpoofSlot = false;
+        mWaitRetries = 0;
+        mBreakingProgress = 0;
     }
 }
 
@@ -1094,11 +1222,18 @@ void OreMiner::onRenderEvent(RenderEvent& event)
 
     if (mRenderBlock.mValue && mIsMiningBlock && mCurrentBlockPos.x != INT_MAX)
     {
-        float progress = std::clamp(mBreakingProgress / mCurrentDestroySpeed, 0.f, 1.f);
+        // progress считаем из тех же тиков, что крутят ванильное ломание, —
+        // бокс сидит ровно на ломаемом блоке и сжимается к его центру.
+        float progress = mRequiredTicks > 0
+            ? std::clamp(static_cast<float>(mMineTicks) / static_cast<float>(mRequiredTicks), 0.f, 1.f)
+            : 0.f;
         if (progress > 0.01f)
         {
-            glm::vec3 blockPos = glm::vec3(mCurrentBlockPos) + glm::vec3(0.5f - progress / 2.f);
-            RenderUtils::drawOutlinedAABB(AABB(blockPos, glm::vec3(progress)), true, ImColor(0, 255, 0, 255));
+            glm::vec3 center = glm::vec3(mCurrentBlockPos) + glm::vec3(0.5f);
+            float s = std::max(progress, 0.05f);
+            glm::vec3 mn = center - glm::vec3(s * 0.5f);
+            glm::vec3 mx = center + glm::vec3(s * 0.5f);
+            RenderUtils::drawOutlinedAABB(AABB(mn, mx, true), true, ImColor(0, 255, 0, 255));
         }
     }
 

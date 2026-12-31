@@ -259,37 +259,35 @@ void BlockUtils::placeBlock(glm::vec3 pos, int side)
 void BlockUtils::startDestroyBlock(glm::vec3 pos, int side)
 {
     auto player = ClientInstance::get()->getLocalPlayer();
+    if (!player || !player->getPos()) return;
+
     glm::ivec3 blockPos = pos;
     if (side == -1) side = getExposedFace(blockPos);
+    if (side == -1) side = 1;
 
-    glm::vec3 vec = blockPos;
+    HitResult* res = player->getLevel() ? player->getLevel()->getHitResult() : nullptr;
+    if (!res) return;
 
-    if (side != -1) vec += blockFaceOffsets[side] * -0.5f;
+    // Раньше сюда писался vec3 с половинными смещениями по грани, который
+    // потом присваивался в glm::ivec3 mBlockPos: усечение к нулю сдвигало
+    // хит-результат на СОСЕДНИЙ блок (например, по -Z на единицу). Ванильный
+    // оверлей трещин и ESP-боксы по HitResult рисовались не на том блоке,
+    // который реально ломался. Теперь честно: блок — сам блок, точка
+    // попадания — на грани (clickPosOffsets), луч — от глаз к точке.
+    glm::vec3 hitPoint = glm::vec3(blockPos) + clickPosOffsets[side];
 
-    HitResult* res = player->getLevel()->getHitResult();
-
-    vec += blockFaceOffsets[side] * 0.5f;
-
-    res->mBlockPos = vec;
-    res->mFacing = side;
-
+    res->mBlockPos = blockPos;
+    res->mFacing = static_cast<unsigned char>(side);
     res->mType = HitType::BLOCK;
     res->mIndirectHit = false;
-    res->mRayDir = vec;
-    res->mPos = blockPos;
+    res->mPos = hitPoint;
+    res->mStartPos = *player->getPos() + glm::vec3(0.f, 1.62f, 0.f);
+    glm::vec3 dir = hitPoint - res->mStartPos;
+    float len = glm::length(dir);
+    res->mRayDir = len > 1e-5f ? dir / len : glm::vec3(0.f, 0.f, 1.f);
 
     bool isDestroyedOut = false;
     player->getGameMode()->startDestroyBlock(&blockPos, side, isDestroyedOut);
-
-    vec += blockFaceOffsets[side] * -0.5f;
-
-    res->mBlockPos = vec;
-    res->mFacing = side;
-
-    res->mType = HitType::BLOCK;
-    res->mIndirectHit = false;
-    res->mRayDir = vec;
-    res->mPos = blockPos;
 }
 
 static constexpr int AIR_RUNTIME_ID = 3690217760;
