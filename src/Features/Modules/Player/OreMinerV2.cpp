@@ -2215,6 +2215,8 @@ const char *OreMinerV2::botPhaseLabel() const {
     return "Bot: mining like a human";
   case BotPhase::RetryWait:
     return "Bot: server rollback — retrying";
+  case BotPhase::DecideNext:
+    return "Bot: next ore in pocket";
   case BotPhase::EnsureCreativeAfter:
     return "Bot: -> creative (gm)";
   default:
@@ -2319,6 +2321,18 @@ void OreMinerV2::botAbort(const char *why, Actor *player, uint64_t now,
       mCurrentClusterIdx++;
   }
 
+  if (!isTransient && mBot.mValue && mBotTargetIdx >= 0 &&
+      mState == MineState::Mining &&
+      mCurrentClusterIdx < static_cast<int>(mCurrentCluster.size())) {
+    // Жила не закончилась — сессия продолжается со следующего блока:
+    // DecideNext сам решит, годится ли текущая ямка (тогда gm не трогаем
+    // вообще), или всё же нужна новая ямка через креатив. Раньше каждый
+    // сбой/блок уводил в креатив и обратно — цацки на ровном месте.
+    mBotPhase = BotPhase::DecideNext;
+    mBotShouldRotate = false;
+    return;
+  }
+
   mBotPhase = BotPhase::EnsureCreativeAfter;
   mBotGmSent = false;
   mBotGmRetries = 0;
@@ -2352,6 +2366,44 @@ bool OreMinerV2::botTargetPresent() {
   if (!TRY_CALL([&]() { b = src->getBlock(mBotTarget); }) || !b || !b->mLegacy)
     return false;
   return !b->mLegacy->isAir();
+}
+
+bool OreMinerV2::botCanMineFromHere(Actor *player) {
+  if (!player || !player->getPos() || mBotTarget.x == INT_MAX)
+    return false;
+  // Нужна открытая грань, иначе сервер ломание не примет как честное.
+  if (BlockUtils::getExposedFace(mBotTarget) == -1)
+    return false;
+  const glm::vec3 eye = *player->getPos() + glm::vec3(0.f, 1.62f, 0.f);
+  if (glm::distance(eye, glm::vec3(mBotTarget) + glm::vec3(0.5f)) > 5.f)
+    return false;
+  auto *src = ClientInstance::get() ? ClientInstance::get()->getBlockSource()
+                                    : nullptr;
+  if (!src)
+    return false;
+  bool ok = false;
+  TRY_CALL([&]() {
+    Block *b = src->getBlock(mBotTarget);
+    if (!b || !b->mLegacy || b->mLegacy->isAir())
+      return;
+    const glm::vec3 pp = *player->getPos();
+    const glm::ivec3 feet(static_cast<int>(std::floor(pp.x)),
+                          static_cast<int>(std::floor(pp.y)),
+                          static_cast<int>(std::floor(pp.z)));
+    const glm::ivec3 head = feet + glm::ivec3(0, 1, 0);
+    const glm::ivec3 fl = feet - glm::ivec3(0, 1, 0);
+    if (!BlockUtils::isAirBlock(feet) || !BlockUtils::isAirBlock(head) ||
+        BlockUtils::isAirBlock(fl))
+      return;
+    Block *fb = src->getBlock(fl);
+    if (!fb || !fb->mLegacy)
+      return;
+    const int fid = fb->mLegacy->getBlockId();
+    if (fid >= 8 && fid <= 11) // жидкость под ногами — не стоим
+      return;
+    ok = true;
+  });
+  return ok;
 }
 
 // Стоим ли уже в ямке, годной для этой руды (2 воздуха, твёрдый пол, руда
@@ -2758,12 +2810,11 @@ void OreMinerV2::botFinishMined(Actor *player, uint64_t now,
   // поэтому «обратно в креатив» случится только после вердикта.
   startCheck(target, seenId, decides, std::move(before));
 
-  mBotPhase = BotPhase::EnsureCreativeAfter;
-  mBotGmSent = false;
-  mBotGmRetries = 0;
-  mBotGmSentAt = 0;
-  mBotPhaseAt = 0;
-  mBotPhaseStart = now;
+  // В креатив сразу после блока НЕ уходим: DecideNext продолжит сессию
+  // со следующим блоком жилы/области прямо из выживания (креатив — только
+  // когда копать нечего или нужна ямка в другом месте). Иначе на каждый
+  // блок: gm в креатив -> проверка ямки -> gm в выживание -> копка.
+  mBotPhase = BotPhase::DecideNext;
   mBotShouldRotate = false;
 }
 
@@ -2781,7 +2832,15 @@ void OreMinerV2::botTick(Actor *player, uint64_t now) {
 
   case BotPhase::EnsureCreative: {
     glm::vec3 stand;
-    if (botStandingPocketOk(player, &stand) && chunksReadyAround(stand, 1)) {
+    bool pocketOk = botStandingPocketOk(player, &stand);
+    if (!pocketOk && botCanMineFromHere(player)) {
+      // Ямка не вплотную к этому блоку, но он в пределах досягаемости с
+      // текущего места (соседний блок той же жилы): креатив и новую ямку
+      // не трогаем — копка продолжит сессию прямо отсюда, из выживания.
+      stand = *player->getPos();
+      pocketOk = true;
+    }
+    if (pocketOk && chunksReadyAround(stand, 1)) {
       // Уже стоим в ямке у этой руды — соседей копать не надо, сразу вниз.
       mBotPocketStand = stand;
       mBotPhase = BotPhase::EnsureSurvival;
@@ -3016,6 +3075,101 @@ void OreMinerV2::botTick(Actor *player, uint64_t now) {
       mBotSawAirAt = now;
       mLastBusyAt = now;
     }
+    return;
+  }
+
+  case BotPhase::DecideNext: {
+    // Сессия одного захода: блок/жила только что закончены. Сначала —
+    // следующий блок той же жилы, затем любая ближайшая руда в области
+    // досягаемости; креатив — только когда и то и другое кончилось или
+    // текущая позиция для следующего блока не годится (это разрулит
+    // EnsureCreative: ямка вплотную/досягаемость -> сразу в выживание,
+    // иначе gm в креатив за новой ямкой).
+    if (!mBot.mValue) {
+      mBotPhase = BotPhase::EnsureCreativeAfter;
+      mBotGmSent = false;
+      mBotGmRetries = 0;
+      mBotGmSentAt = 0;
+      mBotPhaseAt = 0;
+      mBotPhaseStart = now;
+      return;
+    }
+
+    auto *src = ClientInstance::get() ? ClientInstance::get()->getBlockSource()
+                                      : nullptr;
+    if (!src)
+      return;
+
+    // 1) Следующий блок текущего кластера.
+    while (mCurrentClusterIdx >= 0 &&
+           mCurrentClusterIdx < static_cast<int>(mCurrentCluster.size())) {
+      const BlockPos p = mCurrentCluster[mCurrentClusterIdx];
+      if (mMinedPositions.contains(p) || mBlacklistedPositions.contains(p)) {
+        mCurrentClusterIdx++;
+        continue;
+      }
+      Block *b = nullptr;
+      const bool okb = TRY_CALL([&]() { b = src->getBlock(p); });
+      if (!okb || !b || !b->mLegacy || b->mLegacy->isAir()) {
+        mMinedPositions.insert(p);
+        mCurrentClusterIdx++;
+        continue;
+      }
+      InvSnapshot before = getInventorySnapshot();
+      if (!botBeginTarget(p, b->mLegacy->getBlockId(), false, player,
+                          std::move(before))) {
+        mMinedPositions.insert(p);
+        mCurrentClusterIdx++;
+        continue;
+      }
+      mState = MineState::Mining;
+      return; // ведёт EnsureCreative (без gm, если ямка годится)
+    }
+
+    // 2) Кластер кончился — ближайшая найденная руда (в области, где
+    //    стоим, или следующая цель вдали — её подберёт обычный цикл:
+    //    креатив -> ямка -> телепорт -> выживание).
+    if (player->getPos()) {
+      auto cluster = findNearestCluster(*player->getPos(), mMinedPositions);
+      if (!cluster.empty()) {
+        mCurrentCluster = cluster;
+        mCurrentClusterIdx = 0;
+        auto it = mFilteredBlocks.find(mCurrentCluster[0]);
+        mCurrentClusterOreId =
+            (it != mFilteredBlocks.end() && it->second.block &&
+             it->second.block->mLegacy)
+                ? it->second.block->mLegacy->getBlockId()
+                : 0;
+        const BlockPos fp = mCurrentCluster[0];
+        Block *fb = nullptr;
+        const bool okf = TRY_CALL([&]() { fb = src->getBlock(fp); });
+        if (okf && fb && fb->mLegacy && !fb->mLegacy->isAir()) {
+          InvSnapshot before = getInventorySnapshot();
+          mClusterNo++;
+          mClusterReal = mClusterFake = mClusterNoDrop = 0;
+          if (botBeginTarget(fp, fb->mLegacy->getBlockId(), true, player,
+                             std::move(before))) {
+            mState = MineState::Mining;
+            return; // ведёт EnsureCreative, как и первый блок кластера
+          }
+        }
+        mMinedPositions.insert(fp);
+        mCurrentCluster.clear();
+        mCurrentClusterIdx = 0;
+      }
+    }
+
+    // 3) Копать нечего — обратно в креатив и сброс цели.
+    mState = MineState::Idle;
+    mCurrentCluster.clear();
+    mCurrentClusterIdx = 0;
+    mBotPhase = BotPhase::EnsureCreativeAfter;
+    mBotGmSent = false;
+    mBotGmRetries = 0;
+    mBotGmSentAt = 0;
+    mBotPhaseAt = 0;
+    mBotPhaseStart = now;
+    mBotShouldRotate = false;
     return;
   }
 
