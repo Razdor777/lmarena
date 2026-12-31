@@ -74,6 +74,7 @@ void Aura::resetTarget() {
     mTiming           = HitTiming{};
     mLastSlot         = 0;
     sHasTarget        = false;
+    sTarget            = nullptr;
     sTargetRuntimeID  = 0;
     sTrailHistory.clear();
     sLastTrailUpdate  = 0;
@@ -608,6 +609,7 @@ void Aura::onBaseTickEvent(BaseTickEvent& event) {
                 mTargetRuntimeID = newTarget->getRuntimeID();
                 sTargetRuntimeID = mTargetRuntimeID;
                 sHasTarget       = true;
+                sTarget            = newTarget;
                 mAutoTargeted    = true;
                 mTargetLockTime  = NOW;
 
@@ -643,6 +645,7 @@ void Aura::onBaseTickEvent(BaseTickEvent& event) {
                     mTargetRuntimeID = target->getRuntimeID();
                     sTargetRuntimeID = mTargetRuntimeID;
                     sHasTarget       = true;
+                    sTarget            = target;
                     mAutoTargeted    = true;
                     mTargetLockTime  = NOW;
 
@@ -662,6 +665,7 @@ void Aura::onBaseTickEvent(BaseTickEvent& event) {
 
     sTargetRuntimeID = mTargetRuntimeID;
     sHasTarget       = true;
+    sTarget            = target;
 
     if (NOW - mTargetLockTime < static_cast<int64_t>(mReactionDelay.mValue))
         return;
@@ -985,6 +989,7 @@ void Aura::onRenderEvent(RenderEvent& event) {
     Actor* resolvedTarget = ActorUtils::getActorFromRuntimeID(sTargetRuntimeID);
     if (!resolvedTarget) {
         sHasTarget       = false;
+        sTarget            = nullptr;
         sTargetRuntimeID = 0;
         sTrailHistory.clear();
         return;
@@ -993,12 +998,14 @@ void Aura::onRenderEvent(RenderEvent& event) {
     try {
         if (resolvedTarget->isDead() || resolvedTarget->getHealth() <= 0.f) {
             sHasTarget       = false;
+            sTarget            = nullptr;
             sTargetRuntimeID = 0;
             sTrailHistory.clear();
             return;
         }
     } catch (...) {
         sHasTarget       = false;
+        sTarget            = nullptr;
         sTargetRuntimeID = 0;
         sTrailHistory.clear();
         return;
@@ -1073,6 +1080,7 @@ void Aura::onRenderEvent(RenderEvent& event) {
     if (font) ImGui::PopFont();
     } catch (...) {
         sHasTarget       = false;
+        sTarget            = nullptr;
         sTargetRuntimeID = 0;
     }
 }

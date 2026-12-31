@@ -200,7 +200,7 @@ void JumpCircles::drawCircle(ImDrawList* dl, const Circle& c, uint64_t now)
     ring.reserve(kSegments);
     for (int i = 0; i < kSegments; i++)
     {
-        const float a = static_cast<float>(i) / kSegments * 2.f * kPi;
+        const float a = static_cast<float>(i) / kSegments * 2.f * JumpCirclesImpl::kPi;
         const glm::vec3 p = c.pos + glm::vec3(std::cos(a) * half, 0.f, std::sin(a) * half);
         ImVec2 s;
         if (!RenderUtils::worldToScreen(p, s)) return;

@@ -124,6 +124,7 @@ public:
 
     static inline int64_t  sTargetRuntimeID = 0;
     static inline bool     sHasTarget       = false;
+    static inline Actor*   sTarget            = nullptr;
 
     glm::vec3 mCurrentAimOffset = glm::vec3(0.f);
     glm::vec2 mCurrentRotations = glm::vec2(0.f);
