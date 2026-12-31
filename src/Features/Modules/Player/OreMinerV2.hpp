@@ -27,6 +27,43 @@ public:
   // === Follow mode (TP to cluster and stay there) ===
   BoolSetting mFollow = BoolSetting("Follow", "Teleport to clusters and mine continuously without returning", false);
 
+  // === Bot mode — цикл «креатив → gm в чат → честная копка → gm → след. руда» ===
+  // Включено — модуль работает как бот с чатом:
+  //   1. на входе обязан быть КРЕАТИВ (если в выживании — пишет в чат команду
+  //      ниже, чтобы зайти в креатив). В креативе руда ищется в пределах
+  //      kBotMineReach (128 бл.: дальше телепорт не доходит, а чанки не
+  //      успевают прогрузиться — блок читается воздухом и «копка» выходит
+  //      ложной). Саму руду НЕ трогают: в креативе она не выпадет.
+  //   2. Нашёл руду — в креативе выкапывает СОСЕДНИЕ с ней блоки (не саму
+  //      цель и не другие руды): ямку в 2 блока высотой с твёрдым полом,
+  //      телепортируется в неё (ноги на полу, скорость 0 — ни застревания,
+  //      ни урона от падения при смене режима).
+  //   3. Пишет в чат команду выживания (по умолчанию тоже "gm" — сервер с
+  //      командой-тогглом) и ждёт подтверждения смены режима + земли под
+  //      ногами.
+  //   4. Ломает цель по-человечески: ставит инструмент, жмёт старт ломания
+  //      и ждёт РЕАЛЬНОЕ время по скорости ломания этого блока этим
+  //      инструментом (+2 тика запаса), качая головой на блок и взмахивая
+  //      рукой. Никаких инста-разрушений пакетами в одном тике — флаги
+  //      «быстро сломал» не срабатывают.
+  //   5. После копки — обратно в креатив командой в чат, и ко следующей руде.
+  // Выключено — старое поведение (инста-копка пакетами).
+  BoolSetting mBot = BoolSetting(
+      "Bot",
+      "Chat bot: creative search + dig neighbour pocket -> gm to survival -> "
+      "mine like a human -> gm to creative -> next ore",
+      false);
+  // Команды в чат (без "/": уходит обычным сообщением чата, как печатает
+  // игрок). По умолчанию обе "gm" — расчёт на серверную команду-тоггл.
+  // Если на сервере gm без аргументов не тогглит, пропиши свои варианты,
+  // например Creative Cmd = "gm 1", Survival Cmd = "gm 0".
+  StringSetting mBotCreativeCmd = StringSetting(
+      "Bot Creative Cmd", "Chat text sent to enter creative (default: gm)",
+      "gm");
+  StringSetting mBotSurvivalCmd = StringSetting(
+      "Bot Survival Cmd", "Chat text sent to enter survival (default: gm)",
+      "gm");
+
   // === Auto Relocate ===
   // То, что раньше делалось руками: всё вокруг выкопано -> 2-3 раза
   // ".tp 10000 ~ 10000" с паузой ~0.6 с -> копать дальше. Теперь само:
@@ -134,12 +171,15 @@ public:
             "Mine coal / iron / gold / diamond / emerald ores, auto-skip fakes",
             ModuleCategory::Player, 0, false) {
     addSettings(&mSpeed, &mStepDistance, &mSilentAccept, &mSwing,
-                &mVeinMiner, &mFollow, &mAutoRelocate, &mIdleTime, &mHopCount,
+                &mVeinMiner, &mFollow, &mBot, &mBotCreativeCmd,
+                &mBotSurvivalCmd, &mAutoRelocate, &mIdleTime, &mHopCount,
                 &mHopDelay, &mAutoDrop, &mOnlyExposedOres, &mPatternFilter,
                 &mClusters, &mCoal, &mIron, &mGold, &mDiamond, &mEmerald,
                 &mDebug, &mDumpSeen, &mVerifyTimeout, &mDrawBlocks, &mDrawPath,
                 &mDrawTarget, &mDrawCluster);
 
+    VISIBILITY_CONDITION(mBotCreativeCmd, mBot.mValue);
+    VISIBILITY_CONDITION(mBotSurvivalCmd, mBot.mValue);
     VISIBILITY_CONDITION(mDumpSeen, mDebug.mValue);
     VISIBILITY_CONDITION(mIdleTime, mAutoRelocate.mValue);
     VISIBILITY_CONDITION(mHopCount, mAutoRelocate.mValue);
@@ -282,12 +322,22 @@ public:
 
   // Скрыто: копаем руду не дальше kMineReach блоков (от глаз до центра
   // блока) — дальше цепочка телепортов чаще не доходит, вместо дропа nodrop.
-  // Сканер читает чуть шире (чанки, чья ближняя точка ближе kScanReach по
+  // Сканер читает чуть шире (чанки, чья ближняя точка ближе scanReach() по
   // горизонтали), чтобы у Pattern Filter были соседние чанки, и только
-  // подчанки в пределах y ± kMineReach — остальные копать всё равно нельзя.
+  // подчанки в пределах y ± mineReach() — остальные копать всё равно нельзя.
+  // Bot: лимит 60 снимается, но не до бесконечности. Раньше было 512 —
+  // телепорт-цепочка до ямки упиралась в край прогруженных сервером
+  // чанков, клиент оставался «впереди» сервера (Silent Accept глотал
+  // откаты), блок читался воздухом и копка засчитывалась ложно. 128 бл.
+  // (~8 чанков) — в пределах ходовой дальности прогрузки: цепочка
+  // телепортов доходит, а гейты в botTick ждут чанки вокруг цели/ямки.
   static constexpr float kMineReach = 60.f;
-  static constexpr float kScanReach = kMineReach + 16.f;
-  static constexpr int kScanRings = 5;    // ceil(76 / 16): дальше колец нет
+  static constexpr float kBotMineReach = 128.f;
+  static constexpr int kScanRings = 5;             // ceil(76 / 16)
+  static constexpr int kBotScanRings = 9;          // ceil(144 / 16)
+  float mineReach() const;
+  float scanReach() const { return mineReach() + 16.f; }
+  int scanRings() const;
   static constexpr int kScanPerTick = 16; // прочитанных подчанков за тик
 
   ChunkPos mSearchCenter;
@@ -328,11 +378,107 @@ public:
   int mClusterNo = 0; // сквозной номер кластера (для дампа)
   float mLastMineDist = -1.f; // дистанция до блока в последнем mineBlockAtPos
 
+  // Снимок инвентаря: имя предмета -> сколько всего штук (нужен Bot-секции
+  // ниже; основная проверка дропа использует тот же тип).
+  using InvSnapshot = std::unordered_map<std::string, int>;
+
+  // =====================================================
+  // Bot — конечный автомат одного блока руды (см. настройку mBot)
+  // =====================================================
+  // EnsureCreative      — ждём креатив (шлём gm в чат, если не в нём); если
+  //                       уже стоим в годной ямке у этой руды — пропускаем.
+  // PickPocket          — в креативе выкапываем соседние блоки под ямку 2
+  //                       высотой и телепортируемся в неё.
+  // EnsureSurvival      — шлём gm в чат, ждём подтверждения режима, осёдлости
+  //                       и земли под ногами.
+  // HumanMining         — ломаем цель как человек: старт ломания, тики по
+  //                       реальной скорости инструмента/блока (+2 запаса),
+  //                       взмахи, голова на блок. Только потом разрушение.
+  // EnsureCreativeAfter — обратно в креатив (gm в чат), потом следующий блок.
+  enum class BotPhase {
+    None,
+    EnsureCreative,
+    PickPocket,
+    EnsureSurvival,
+    HumanMining,
+    // Сервер откатил сломанный блок: пауза и новая попытка ломания (до
+    // kBotMaxMineAttempts), а не вечный цикл «копал — откат — копал».
+    RetryWait,
+    EnsureCreativeAfter
+  };
+  static constexpr uint64_t kBotGmTimeoutMs = 2500; // ждём смену режима столько
+  static constexpr int kBotGmMaxTries = 3;          // попыток отправить gm
+  static constexpr uint64_t kBotSettleMs = 350;     // после gm в выживание
+  static constexpr uint64_t kBotGroundTimeoutMs = 3000; // землю ждём не дольше
+  static constexpr int kBotMaxMineAttempts = 3;     // попыток ломания одной руды
+  static constexpr int kBotMaxPocketTries = 2;      // пересозданий ямки при откате ТП
+  static constexpr uint64_t kBotRollbackConfirmMs = 700; // сколько ждём отката
+  static constexpr uint64_t kBotRetryPauseMs = 450; // пауза между попытками
+  static constexpr uint64_t kBotChunkWaitMs = 3000; // ждём прогрузки чанков вокруг цели/ямки; потом временный пропуск (руду не хороним)
+
+  BotPhase mBotPhase = BotPhase::None;
+  BlockPos mBotTarget{INT_MAX, INT_MAX, INT_MAX};
+  int mBotTargetIdx = -1;   // индекс цели в mCurrentCluster (-1 — не наш)
+  int mBotSeenId = 0;       // id блока в момент захвата цели
+  bool mBotDecides = false; // первый блок кластера (проверка решает судьбу)
+  InvSnapshot mBotBefore;   // инвентарь до начала ломания цели
+  glm::vec3 mBotPocketStand{};
+  bool mBotGmSent = false;
+  int mBotGmRetries = 0;
+  uint64_t mBotGmSentAt = 0;
+  uint64_t mBotPhaseAt = 0;    // когда режим впервые подтвердился
+  uint64_t mBotPhaseStart = 0; // начало фазы
+  int mBotPrevSlot = -1;
+  int mBotToolSlot = -1;
+  int mBotFace = 1;
+  int mBotMineTicks = 0;
+  int mBotRequiredTicks = 0; // только для сторожевого тайм-аута, не для разрушения
+  int mBotSwingTick = 0;
+  bool mBotShouldRotate = false; // PacketOut: держать голову на блоке
+  int mBotMineAttempts = 0;      // стартовано ломаний этой руды (с откатами)
+  int mBotPocketTries = 0;       // сколько раз строили ямку для этой руды
+  bool mBotSawAir = false;       // блок уже исчезал (предсказание клиента)
+  uint64_t mBotSawAirAt = 0;     // когда впервые стал воздухом
+  uint64_t mBotRetryAt = 0;      // RetryWait: когда пробуем снова
+  int mBotAirborneTicks = 0;     // тиков подряд не на земле при ломании
+
+  bool botBeginTarget(const BlockPos &pos, int seenId, bool decides,
+                      Actor *player, InvSnapshot before);
+  void botTick(Actor *player, uint64_t now);
+  // isTransient: чанки/позиция — руду не хороним и кластер не хороним,
+  // цель вернётся в поиск после прогрузки (см. реализацию).
+  void botAbort(const char *why, Actor *player, uint64_t now,
+                bool isTransient = false);
+  void botFinishMined(Actor *player, uint64_t now, bool alreadyBroken);
+  // Сервер откатил сломанный блок: стоп ломания, пауза и ещё попытка
+  // (или здача цели после kBotMaxMineAttempts попыток).
+  void botRollbackRetry(Actor *player, uint64_t now);
+  void botBeginHumanMining(Actor *player, uint64_t now);
+  // Пакетное ломание в человеческом темпе: StartDestroy пакетом, честное
+  // время в HumanMining, затем Stop+Destroy. Ручной GameMode-цикл прогресс
+  // не крутил — сервер принимает именно эту цепочку при честном тайминге.
+  void botSendStartDestroy(Actor *player);
+  void botSendStopDestroy(Actor *player);
+  bool botSendFinishDestroy(Actor *player);
+  void botStopHuman(Actor *player);
+  void botResetTarget();
+  int botGameType(Actor *player) const; // -1 — режим неизвестен
+  // Отправить gm в чат и подождать смены режима. Всегда — через чат
+  // (PacketUtils::sendChatMessage), как печатает игрок.
+  bool botWaitGameType(int target, uint64_t now);
+  bool botStandingPocketOk(Actor *player, glm::vec3 *standOut = nullptr);
+  // Целевой блок сейчас читается как не-воздух (чанк прогружен и клиент
+  // его видит). Ложные «сломал» начинались именно с чтения воздуха.
+  bool botTargetPresent();
+  // Ячейки ямки чистые: ноги/голова — воздух или выкапываемо, пол твёрдый.
+  bool botPocketCellsOk(const glm::ivec3 &feet);
+  bool botBuildPocket(Actor *player, glm::vec3 &standOut);
+  int botFaceTowardPocket();
+  const char *botPhaseLabel() const;
+
   // =====================================================
   // Drop verification — что реально упало в инвентарь после удара
   // =====================================================
-  // Снимок инвентаря: имя предмета -> сколько всего штук.
-  using InvSnapshot = std::unordered_map<std::string, int>;
   // Прирост между двумя снимками: (имя предмета, +штук), по имени.
   using DropList = std::vector<std::pair<std::string, int>>;
 

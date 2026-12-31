@@ -110,19 +110,13 @@ struct AABB {
         glm::vec3 mBounds[2];
     };
 
+    // min = position, max = position + size. Конструктор был инвертирован
+    // (mMin получал position+size, mMax — position): углы бокса для
+    // отрисовки от этого не страдали, а вот getClosestPoint() врал всегда —
+    // целился в дальний угол блока вместо ближайшей точки.
     AABB(const glm::vec3& position, const glm::vec3& size) {
-        /*this->upper.x = position.x;
-        this->lower.x = position.x + size.x;
-        this->upper.y = position.y;
-        this->lower.y = position.y + size.y;
-        this->upper.z = position.z;
-        this->lower.z = position.z + size.z;*/
-        mMin.x = position.x + size.x;
-        mMin.y = position.y + size.y;
-        mMin.z = position.z + size.z;
-        mMax.x = position.x;
-        mMax.y = position.y;
-        mMax.z = position.z;
+        mMin = position;
+        mMax = position + size;
     }
 
     AABB(const glm::vec3& min, const glm::vec3& max, bool) : mMin(min), mMax(max) {}

@@ -17,51 +17,101 @@
 
 static uintptr_t deviceModelAddr;
 
+// Адрес резолвится ЗДЕСЬ, в момент инжекта, а не кэшируется в onInit:
+// порядок инициализации модулей vs SigManager в разных билдах плавал, и
+// закэшированный 0 тихо убивал самый первый inject() — модуль числился
+// включённым, патч не стоял, а ручной тоггл «чинил» просто потому, что
+// к тому моменту сигнатура уже была готова и onEnable звали заново.
+static uintptr_t resolveDeviceModelAddr()
+{
+    uintptr_t addr = SigManager::ConnectionRequest_create_DeviceModel;
+    if (addr != 0) deviceModelAddr = addr;
+    return addr != 0 ? addr : deviceModelAddr;
+}
+
 void DeviceSpoof::onInit()
 {
-    deviceModelAddr = SigManager::ConnectionRequest_create_DeviceModel;
+    deviceModelAddr = resolveDeviceModelAddr();
+    spdlog::info("[DeviceSpoof] DeviceModel sig @ 0x{:X}",
+                 deviceModelAddr);
 }
 
 bool DeviceSpoof::inject() {
+    // Идемпотентность: повторный onEnable без onDisable (перезагрузка
+    // конфига и т.п.) не должен перечитывать originalData уже из-под
+    // установленного патча — иначе eject() «восстановит» байты патча.
+    if (mInjected) return true;
+
+    const uintptr_t addr = resolveDeviceModelAddr();
+
     // If the signature did not resolve, patching would write into address 0.
     // Bail out (and report) instead of crashing the game.
-    if (deviceModelAddr == 0)
+    if (addr == 0)
     {
         spdlog::error("[DeviceSpoof] signature not found, cannot inject");
         return false;
     }
 
-    MemUtils::ReadBytes((void *) deviceModelAddr, originalData, sizeof(originalData));
+    MemUtils::ReadBytes((void *) addr, originalData, sizeof(originalData));
 
-    MemUtils::NopBytes(deviceModelAddr, 7);
-    patchPtr = AllocateBuffer((void *) deviceModelAddr);
+    MemUtils::NopBytes(addr, 7);
+    patchPtr = AllocateBuffer((void *) addr);
+    if (!patchPtr)
+    {
+        spdlog::error("[DeviceSpoof] AllocateBuffer failed @ 0x{:X}", addr);
+        MemUtils::writeBytes(addr, originalData, sizeof(originalData));
+        return false;
+    }
     MemUtils::writeBytes((uintptr_t) patchPtr, patch, sizeof(patch));
 
     auto toOriginalAddrRip4 = MemUtils::GetRelativeAddress((uintptr_t) patchPtr + sizeof(patch) + 1,
-                                                           deviceModelAddr + sizeof(originalData));
+                                                           addr + sizeof(originalData));
 
     MemUtils::writeBytes((uintptr_t) patchPtr + sizeof(patch), "\xE9", 1);
     MemUtils::writeBytes((uintptr_t) patchPtr + sizeof(patch) + 1, &toOriginalAddrRip4, sizeof(int32_t));
 
-    auto newRelRip4 = MemUtils::GetRelativeAddress(deviceModelAddr + 1, (uintptr_t) patchPtr);
+    auto newRelRip4 = MemUtils::GetRelativeAddress(addr + 1, (uintptr_t) patchPtr);
 
-    MemUtils::writeBytes(deviceModelAddr, "\xE9", 1);
-    MemUtils::writeBytes(deviceModelAddr + 1, &newRelRip4, sizeof(int32_t));
+    MemUtils::writeBytes(addr, "\xE9", 1);
+    MemUtils::writeBytes(addr + 1, &newRelRip4, sizeof(int32_t));
 
+    // Верификация: перечитаем первый байт — там обязан стоять jmp (0xE9).
+    // Если запись молча не легла, честно сообщаем и откатываемся (mInjected
+    // выставляем до eject(), иначе он выйдет по guard'у и не восстановит).
     mInjected = true;
+    unsigned char check = 0;
+    MemUtils::ReadBytes((void *) addr, &check, 1);
+    if (check != 0xE9)
+    {
+        spdlog::error("[DeviceSpoof] patch verify failed @ 0x{:X} (got 0x{:02X})",
+                      addr, check);
+        eject();
+        return false;
+    }
+    spdlog::info("[DeviceSpoof] injected @ 0x{:X}", addr);
     return true;
 }
 
 void DeviceSpoof::eject()
 {
-    if (!mInjected || deviceModelAddr == 0) return;
+    if (!mInjected) return;
 
     mInjected = false;
-    MemUtils::writeBytes(deviceModelAddr, originalData, sizeof(originalData));
-    FreeBuffer(patchPtr);
+    const uintptr_t addr = resolveDeviceModelAddr();
+    if (addr != 0)
+        MemUtils::writeBytes(addr, originalData, sizeof(originalData));
+    if (patchPtr)
+    {
+        FreeBuffer(patchPtr);
+        patchPtr = nullptr;
+    }
 }
 
 void DeviceSpoof::spoofMboard() {
+    // Без патча писать некуда: раньше здесь был прямой writeBytes в
+    // patchPtr+2 — при неудачном inject() это запись в nullptr+2.
+    if (!mInjected || !patchPtr) return;
+
     auto editionFaker = gFeatureManager->mModuleManager->getModule<EditionFaker>();
 
     if(!editionFaker || !editionFaker->mEnabled){
@@ -77,12 +127,20 @@ void DeviceSpoof::spoofMboard() {
 
 void DeviceSpoof::onEnable()
 {
-    if (!inject()) return;
-
-    // inject() allocated patchPtr, so the model pointer can be filled in now.
-    // This guarantees the very first connection request after injection is
-    // already spoofed, instead of only the ones that follow a manual toggle.
-    spoofMboard();
+    // Слушатель регистрируем ВСЕГДА, даже если инжект сейчас не удался:
+    // onConnectionRequestEvent доинжектит патч перед самым запросом —
+    // первое же подключение сессии будет спуфнутым, без ручного тогла.
+    const bool ok = inject();
+    if (ok)
+    {
+        // inject() allocated patchPtr, so the model pointer can be filled in now.
+        spoofMboard();
+    }
+    else
+    {
+        spdlog::warn("[DeviceSpoof] inject failed on enable — will retry "
+                     "on the first connection request");
+    }
 
     gFeatureManager->mDispatcher->listen<ConnectionRequestEvent, &DeviceSpoof::onConnectionRequestEvent>(this);
 }
@@ -95,6 +153,11 @@ void DeviceSpoof::onDisable()
 
 void DeviceSpoof::onConnectionRequestEvent(ConnectionRequestEvent& event)
 {
+    // Страховка: патч обязан стоять ДО того, как игра соберёт запрос
+    // (oFunc зовётся после этого события) — доинжектим прямо здесь.
+    if (!mInjected && !inject())
+        spdlog::error("[DeviceSpoof] cannot inject before connection request");
+
     auto editionFaker = gFeatureManager->mModuleManager->getModule<EditionFaker>();
     std::string deviceId;
 

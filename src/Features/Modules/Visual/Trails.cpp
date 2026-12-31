@@ -52,13 +52,13 @@ namespace TrailsImpl
     }
 
     inline ImU32 withAlpha(ImU32 color, float alphaMul) {
-        const uint32_t a = std::clamp(static_cast<uint32_t>(((color >> 24) & 0xFF) * clamp01(alphaMul)), 0u, 255u);
+        const uint32_t a = std::clamp(static_cast<uint32_t>(((color >> 24) & 0xFF) * TrailsImpl::clamp01(alphaMul)), 0u, 255u);
         return (color & 0x00FFFFFFu) | (a << 24);
     }
 
     // Mix toward white (Combatant's "lift" on the head of the trail)
     inline ImU32 liftToWhite(ImU32 color, float t) {
-        t = clamp01(t);
+        t = TrailsImpl::clamp01(t);
         const auto mixChannel = [t](uint32_t c) {
             return static_cast<uint32_t>(c + (255.f - static_cast<float>(c)) * t);
         };
@@ -124,7 +124,7 @@ void Trails::spawnParticle(glm::vec3 pos, float motionScale, int colorIndex)
     const float motion = 0.06f * motionScale;
     Particle p{};
     p.pos = pos;
-    p.velocity = glm::vec3(randomRange(-motion, motion), randomRange(-0.015f, 0.015f), randomRange(-motion, motion));
+    p.velocity = glm::vec3(TrailsImpl::randomRange(-motion, motion), TrailsImpl::randomRange(-0.015f, 0.015f), TrailsImpl::randomRange(-motion, motion));
     p.spawnedAtMs = NOW;
     p.lifeMs = std::max<uint64_t>(1, static_cast<uint64_t>(mParticleLifeMs.mValue));
     p.fadeInMs = std::min<uint64_t>(200, p.lifeMs / 4);
@@ -133,12 +133,12 @@ void Trails::spawnParticle(glm::vec3 pos, float motionScale, int colorIndex)
 
     if (mParticleRandomColor.mValue) {
         ImVec4 rgb{};
-        ImGui::ColorConvertHSVtoRGB(randomRange(0.f, 1.f), randomRange(0.7f, 1.f), randomRange(0.8f, 1.f),
+        ImGui::ColorConvertHSVtoRGB(TrailsImpl::randomRange(0.f, 1.f), TrailsImpl::randomRange(0.7f, 1.f), TrailsImpl::randomRange(0.8f, 1.f),
                                     rgb.x, rgb.y, rgb.z);
         rgb.w = 1.f;
         p.color = ImColor(rgb);
     } else {
-        p.color = colorFor(static_cast<int>(mColorMode.mValue), mColorSpeed.mValue, colorIndex,
+        p.color = TrailsImpl::colorFor(mColorMode.as<int>(), mColorSpeed.mValue, colorIndex,
                            mColor.getAsImColor(), mColor2.getAsImColor());
     }
     mParticles.push_back(p);
@@ -148,9 +148,9 @@ void Trails::spawnParticlesAround(glm::vec3 feet, int count, float radius, float
 {
     for (int i = 0; i < count; i++) {
         glm::vec3 pos(
-            feet.x + randomRange(0.f, 1.f) * radius - radius * 0.5f,
-            feet.y + randomRange(0.f, 1.f) * std::max(0.1f, height),
-            feet.z + randomRange(0.f, 1.f) * radius - radius * 0.5f);
+            feet.x + TrailsImpl::randomRange(0.f, 1.f) * radius - radius * 0.5f,
+            feet.y + TrailsImpl::randomRange(0.f, 1.f) * std::max(0.1f, height),
+            feet.z + TrailsImpl::randomRange(0.f, 1.f) * radius - radius * 0.5f);
         spawnParticle(pos, motionScale, colorIndex);
     }
 }
@@ -193,7 +193,7 @@ void Trails::onBaseTickEvent(BaseTickEvent& event)
             TrailPoint point{};
             point.from = last;
             point.to = pos;
-            point.color = colorFor(static_cast<int>(mColorMode.mValue), mColorSpeed.mValue, colorIndex,
+            point.color = TrailsImpl::colorFor(mColorMode.as<int>(), mColorSpeed.mValue, colorIndex,
                                    mColor.getAsImColor(), mColor2.getAsImColor());
             point.maxTicks = std::max(1, static_cast<int>(mLifeTimeTicks.mValue));
             point.ticks = point.maxTicks;
@@ -267,7 +267,7 @@ void Trails::onRenderEvent(RenderEvent& event)
             if (p.fadeOutMs > 0 && now - p.spawnedAtMs >= p.lifeMs - p.fadeOutMs) {
                 alpha = std::min(alpha, static_cast<float>(p.lifeMs - (now - p.spawnedAtMs)) / static_cast<float>(p.fadeOutMs));
             }
-            alpha = clamp01(alpha);
+            alpha = TrailsImpl::clamp01(alpha);
             if (alpha <= 0.01f) continue;
 
             ImVec2 screen;
@@ -292,7 +292,7 @@ void Trails::onRenderEvent(RenderEvent& event)
 
         ImU32 animated = pt.color;
         if (mColorMode.mValue != ColorMode::Static) {
-            animated = colorFor(static_cast<int>(mColorMode.mValue), mColorSpeed.mValue, phase,
+            animated = TrailsImpl::colorFor(mColorMode.as<int>(), mColorSpeed.mValue, phase,
                                 mColor.getAsImColor(), mColor2.getAsImColor());
         }
         const float lift = std::pow(1.f - position, 2.f) * 0.45f;

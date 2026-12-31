@@ -262,7 +262,7 @@ void WorldParticles::onRenderEvent(RenderEvent& event)
     const float displayHeight = ImGui::GetIO().DisplaySize.y;
     const glm::vec3 camera = RenderUtils::transform.mOrigin;
     const float lineWidth = std::max(0.5f, mLineWidth.mValue);
-    const int colorModeIndex = static_cast<int>(mColorMode.mValue);
+    const int colorModeIndex = mColorMode.as<int>();
     const float speed = mColorSpeed.mValue;
     const ImColor c1 = mColor.getAsImColor();
     const ImColor c2 = mColor2.getAsImColor();
